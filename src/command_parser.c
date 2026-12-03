@@ -209,17 +209,7 @@ static bool swd_auto_detect_target(void) {
     uint32_t cpuid, dbg_id;
     if (!swd_detect(&cpuid, &dbg_id)) return false;
     uint16_t dev_id = dbg_id & 0xFFF;
-    target_type_t tt = TARGET_NONE;
-    switch (dev_id) {
-        case 0x410: case 0x412: case 0x414: case 0x430:
-            tt = TARGET_STM32F1; break;
-        case 0x438:
-            tt = TARGET_STM32F3; break;
-        case 0x413: case 0x419: case 0x421: case 0x423: case 0x433:
-            tt = TARGET_STM32F4; break;
-        case 0x415: case 0x435: case 0x462: case 0x464: case 0x461:
-            tt = TARGET_STM32L4; break;
-    }
+    target_type_t tt = stm32_family_from_dev_id(dev_id);
     if (tt != TARGET_NONE) {
         target_set_type(tt);
         return true;
@@ -667,7 +657,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("TARGET SYNC [baud] [crystal_khz] [reset_delay_ms] [retries] - Reset + bootloader\r\n");
         uart_cli_send("                   (defaults: 115200, 12000, 500ms, 5 retries)\r\n");
         uart_cli_send("TARGET TIMEOUT [<ms>]  - Get/set transparent bridge timeout (default: 50ms)\r\n");
-        uart_cli_send("TARGET TERM [<baud>] [AUTO] - Interactive console (raw host<->target); Ctrl-] to exit\r\n");
+        uart_cli_send("TARGET TERM [<baud>] [<fmt>] [AUTO] - Interactive console (raw host<->target); Ctrl-] to exit\r\n");
         uart_cli_send("                   (AUTO sends 0x7F autobaud sync on connect; optional baud sets rate)\r\n");
         uart_cli_send("TARGET BAUD [<rate>]   - Get/set console baud (default: 115200)\r\n");
         uart_cli_send("TARGET FORMAT [<fmt>]  - Get/set console line format, e.g. 8N1 8E1 7O2 (default: 8N1)\r\n");
@@ -790,7 +780,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("\r\n");
 
     } else if (strcmp(parts->parts[0], "VERSION") == 0) {
-        uart_cli_send("Raiden Pico Glitcher v0.25\r\n");
+        uart_cli_send("Raiden Pico Glitcher v0.26\r\n");
     } else if (strcmp(parts->parts[0], "STATUS") == 0) {
         glitch_config_t *cfg = glitch_get_config();
         system_flags_t *flags = glitch_get_flags();
@@ -1706,10 +1696,19 @@ void command_parser_execute(cmd_parts_t *parts) {
             //   AUTO sends a 0x7F autobaud sync byte on connect.
             extern void target_uart_terminal(bool);
             extern bool target_uart_set_console_baud(uint32_t);
+            extern bool target_uart_set_console_format(const char *);
             bool auto_baud = false;
             for (int i = 2; i < parts->count; i++) {
                 if (strcasecmp(parts->parts[i], "AUTO") == 0) {
                     auto_baud = true;
+                } else if (strlen(parts->parts[i]) == 3 && isdigit((unsigned char)parts->parts[i][0])) {
+                    // 8E1/8N1/7O2 ... — bootloader sessions need EVEN parity, so the
+                    // session line format must be settable here (the bootloader paths
+                    // set it internally, the raw bridge does not).
+                    if (!target_uart_set_console_format(parts->parts[i])) {
+                        api_error("ERROR: TARGET TERM <format> must be <data><parity><stop>, e.g. 8E1\r\n");
+                        goto api_response;
+                    }
                 } else {
                     uint32_t baud = (uint32_t)strtoul(parts->parts[i], NULL, 0);
                     if (baud == 0 || !target_uart_set_console_baud(baud)) {
@@ -3311,40 +3310,11 @@ void command_parser_execute(cmd_parts_t *parts) {
                 uint16_t rev_id = (dbg_id >> 16) & 0xFFFF;
                 uart_cli_printf("  DEV_ID: 0x%03X, REV_ID: 0x%04X\r\n", dev_id, rev_id);
 
-                // Try to identify known STM32 devices
-                const char *chip = "Unknown";
-                switch (dev_id) {
-                    case 0x410: chip = "STM32F1 Medium-density"; break;
-                    case 0x412: chip = "STM32F1 Low-density"; break;
-                    case 0x414: chip = "STM32F1 High-density"; break;
-                    case 0x430: chip = "STM32F1 XL-density"; break;
-                    case 0x438: chip = "STM32F334"; break;
-                    case 0x413: chip = "STM32F405/F407/F415/F417"; break;
-                    case 0x419: chip = "STM32F42x/F43x"; break;
-                    case 0x421: chip = "STM32F446"; break;
-                    case 0x423: chip = "STM32F401xB/C"; break;
-                    case 0x433: chip = "STM32F401xD/E"; break;
-                    case 0x415: chip = "STM32L47x/L48x"; break;
-                    case 0x435: chip = "STM32L43x/L44x"; break;
-                    case 0x462: chip = "STM32L45x/L46x"; break;
-                    case 0x464: chip = "STM32L41x/L42x"; break;
-                    case 0x461: chip = "STM32L496/L4A6"; break;
-                }
-                uart_cli_printf("  Chip: %s\r\n", chip);
+                // Identify the part and auto-set TARGET from the central DEV_ID table
+                uart_cli_printf("  Chip: %s\r\n", stm32_chip_name_from_dev_id(dev_id));
 
-                // Auto-set TARGET based on DEV_ID
                 extern void target_set_type(target_type_t type);
-                target_type_t auto_tt = TARGET_NONE;
-                switch (dev_id) {
-                    case 0x410: case 0x412: case 0x414: case 0x430:
-                        auto_tt = TARGET_STM32F1; break;
-                    case 0x438:
-                        auto_tt = TARGET_STM32F3; break;
-                    case 0x413: case 0x419: case 0x421: case 0x423: case 0x433:
-                        auto_tt = TARGET_STM32F4; break;
-                    case 0x415: case 0x435: case 0x462: case 0x464: case 0x461:
-                        auto_tt = TARGET_STM32L4; break;
-                }
+                target_type_t auto_tt = stm32_family_from_dev_id(dev_id);
                 if (auto_tt != TARGET_NONE) {
                     target_set_type(auto_tt);
                     const stm32_target_info_t *ai = stm32_get_target_info(auto_tt);

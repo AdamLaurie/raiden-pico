@@ -1082,6 +1082,27 @@ void target_uart_init(uint8_t tx_pin, uint8_t rx_pin, uint32_t baud) {
                     TARGET_UART_TX_PIN, TARGET_UART_RX_PIN, baud);
 }
 
+// Prepare UART1 for AN3155 bootloader traffic driven from the CLI (TARGET SEND /
+// TARGET RESPONSE) rather than from TARGET SYNC. `target_enter_bootloader()` does
+// this inline, but the raw bridge never did: after a (re)init — or late enough that
+// the routed TX line has already gone quiet — the first byte is what the
+// *autobauding* STM32 ROM latches onto. Without a clean idle-high gap the auto-baud
+// divisor is measured off the function-switch glitch instead of the 0x7F start bit,
+// so the sync byte is mis-sampled and the ROM never answers.
+//
+// `settle` flushes the RX FIFO after the idle gap (use it whenever the target may
+// still be powered from a previous session, e.g. a fresh host/CLI session that did
+// not power the rail itself); without it only the idle gap is enforced.
+void target_uart_prepare_bootloader(bool settle) {
+    target_uart_ensure_active();
+    uart_set_irq_enables(TARGET_UART_ID, false, false);   // blocking bridge owns RX
+    if (settle) {
+        sleep_ms(BOOTLOADER_UART_SETTLE_MS);
+        while (uart_is_readable(TARGET_UART_ID))
+            uart_getc(TARGET_UART_ID);
+    }
+}
+
 // Diagnostic-payload listener used by the glitch/payload routines: UART1 on GP4/5
 // at 115200 8N1 with the RX IRQ OFF (callers poll the FIFO). Goes through the mux
 // so GRBL/PSU pins are released; it used to re-init UART1 behind every owner's back.
@@ -1158,11 +1179,9 @@ void target_uart_send_string(const char *str) {
 }
 
 void target_uart_send_hex(const char *hex_str) {
-    // Ensure UART1 is on the target pins (re-claims from GRBL if needed).
-    target_uart_ensure_active();
-
-    // Disable UART RX interrupt
-    uart_set_irq_enables(TARGET_UART_ID, false, false);
+    // Ensure UART1 is on the target pins (re-claims from GRBL if needed) and give
+    // a bootloader an idle-high line to auto-baud on before the first byte.
+    target_uart_prepare_bootloader(target_is_stm32(current_target_type));
 
     // Parse hex string and send bytes
     const char *p = hex_str;
@@ -1339,7 +1358,12 @@ void target_uart_terminal(bool send_autobaud) {
     target_uart_ensure_active();
 
     // Apply the console line settings (overriding any bootloader-left parity).
+    // Clear the RX path first: re-initialising a PL011 leaves glitch bytes in the
+    // FIFO, and the session loop reads the FIFO directly (no RX IRQ to filter them),
+    // so one stale byte would be relayed to the host as trailing noise.
     uart_mux_set_line(UART_OWNER_TARGET, console_baud, console_bits, console_parity, console_stop);
+    while (uart_is_readable(TARGET_UART_ID))
+        (void)uart_getc(TARGET_UART_ID);
 
     uart_cli_printf("OK: TARGET TERM @ %u %s on GP%u/GP%u. Press Ctrl-] to exit.\r\n",
                     console_baud, target_uart_get_console_format(),
@@ -1348,17 +1372,48 @@ void target_uart_terminal(bool send_autobaud) {
     // Poll the RX FIFO directly for the session; silence the trigger IRQ.
     uart_set_irq_enables(TARGET_UART_ID, false, false);
 
-    // Autobaud handshake: send 0x7F so an autobaud target locks to our rate.
+    // Autobaud handshake: send 0x7F so an autobaud target locks to our rate, then
+    // read the answer back HERE (the session loop below is what ferries bytes, and
+    // it must not race a synchronous reply through the CLI's separate USB stream).
+    // An STM32 ROM answers 0x79 (ACK) and occasionally also 0x1F if a second sync
+    // byte is sent - kept in order and reported as-is.
     if (send_autobaud) {
+        while (uart_is_readable(TARGET_UART_ID))     // stale bytes from before
+            (void)uart_getc(TARGET_UART_ID);
         uart_putc_raw(TARGET_UART_ID, 0x7F);
         uart_tx_wait_blocking(TARGET_UART_ID);
-        uart_cli_printf("OK: sent 0x7F autobaud sync at %u baud\r\n", console_baud);
+        uint8_t reply[4];
+        uint reply_len = 0;
+        uint64_t deadline = time_us_64() + 500000;   // 500 ms is plenty for an ACK
+        while (time_us_64() < deadline && reply_len < sizeof(reply)) {
+            if (uart_is_readable(TARGET_UART_ID))
+                reply[reply_len++] = uart_getc(TARGET_UART_ID);
+        }
+        if (reply_len) {
+            uart_cli_printf("OK: sent 0x7F autobaud sync at %u baud, reply", console_baud);
+            for (uint i = 0; i < reply_len; i++)
+                uart_cli_printf(" %02X", reply[i]);
+            uart_cli_send("\r\n");
+        } else {
+            uart_cli_printf("OK: sent 0x7F autobaud sync at %u baud\r\n", console_baud);
+        }
     }
+
+    // Session start signpost. The host must switch its *own* line format to match
+    // (the bootloader line is 8E1, the console 8N1), and it cannot tell "line is
+    // idle" from "bytes are on the way" otherwise. Emitted in whatever format this
+    // CLI link is already using, and only after the banner: anything the host sees
+    // AFTER this is the raw target stream.
+    uart_cli_send("\r\nRAIDEN-TERM-READY\r\n");
 
     for (;;) {
         // target -> host (drain everything available this pass)
         while (uart_is_readable(TARGET_UART_ID)) {
-            putchar_raw((char)uart_getc(TARGET_UART_ID));
+            uint8_t b = uart_getc(TARGET_UART_ID);
+            if (debug_mode) {
+                uart_cli_printf("[TERM RX] %02X\r\n", b);
+            }
+            putchar_raw((char)b);
         }
 
         // host -> target (one char per pass; escape leaves the session)
@@ -1366,6 +1421,9 @@ void target_uart_terminal(bool send_autobaud) {
         if (c != PICO_ERROR_TIMEOUT) {
             if (c == TARGET_TERM_ESCAPE) {
                 break;
+            }
+            if (debug_mode) {
+                uart_cli_printf("[TERM TX] %02X\r\n", (uint8_t)c);
             }
             uart_putc_raw(TARGET_UART_ID, (uint8_t)c);
         }
@@ -2013,17 +2071,7 @@ static const stm32_target_info_t *ensure_target_type(void) {
     swd_deinit();
 
     uint16_t dev_id = dbg_id & 0xFFF;
-    target_type_t auto_tt = TARGET_NONE;
-    switch (dev_id) {
-        case 0x410: case 0x412: case 0x414: case 0x430:
-            auto_tt = TARGET_STM32F1; break;
-        case 0x438:
-            auto_tt = TARGET_STM32F3; break;
-        case 0x413: case 0x419: case 0x421: case 0x423: case 0x433:
-            auto_tt = TARGET_STM32F4; break;
-        case 0x415: case 0x435: case 0x462: case 0x464: case 0x461:
-            auto_tt = TARGET_STM32L4; break;
-    }
+    target_type_t auto_tt = stm32_family_from_dev_id(dev_id);
     if (auto_tt == TARGET_NONE) {
         uart_cli_printf("ERROR: Unknown DEV_ID 0x%03X. Set target manually\r\n", dev_id);
         return NULL;
@@ -3003,22 +3051,25 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
         gr.nrst_went_low = false;
         gr.thresh_reached = true;
 
+        // F1-style ADC-gated brownout (identical to target_power_payload): dip the
+        // rail only to the sweep threshold — shallow, above the ~1.77V SRAM-retention
+        // floor so the uploaded payload survives — to trip BOR/POR, hold ~50us for the
+        // reset latch, then restore. A deep/fixed full kill (the old 2ms kill) collapses
+        // VDD past retention and WIPES the SRAM payload before stage1 can run. Same
+        // brownout the STM32F1 bypass uses.
         uint64_t t0 = time_us_64();
         gpio_clr_mask(1u << POWER_PIN1);
-
         while (true) {
             uint16_t val = adc_read();
             if (val < gr.vmin_raw) gr.vmin_raw = val;
             if (val <= thresh) break;
             if (time_us_64() - t0 > 500000) { gr.thresh_reached = false; break; }
         }
-
         if (gr.thresh_reached) {
             sleep_us(50);
             uint16_t val = adc_read();
             if (val < gr.vmin_raw) gr.vmin_raw = val;
         }
-
         gpio_set_dir(POWER_PIN2, GPIO_OUT);
         gpio_set_dir(POWER_PIN3, GPIO_OUT);
         gpio_set_mask(POWER_MASK);
@@ -3065,33 +3116,99 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     // Init UART1 for RX at 115200 baud (matches payload USART1 config)
     target_uart_listen_raw();
 
-    // === Step 5: Set BOOT0=0, pulse nRST — stage 2 sends flash via UART ===
-    // Matches Joe Grand's stm32-fault-injection notebook (cell 30): BOOT0=LOW,
-    // BOOT1 stays HIGH, nRST held LOW ~50ms, then DRIVEN high (not released to a
-    // pull-up), ~100ms settle before reading.
-    uart_cli_send("[5] Setting BOOT0=LOW (flash boot), pulsing nRST (JG timing)...\r\n");
-    uart_cli_send("[6] Receiving flash dump via UART...\r\n");
+    // === Step 5: Flash-boot + warm nRST — FPB remaps the reset vector to stage 2 ===
+    uart_cli_send("[5] BOOT0=0 + warm nRST pulse to launch stage2 (FPB preserved -> redirect)...\r\n");
     gpio_put(BOOT0_PIN, 0);
-    /* BOOT1 left HIGH (matches JG tio3=True; BOOT0=0 makes flash-boot anyway) */
+    /* BOOT1 left HIGH — BOOT0=0 forces flash boot regardless */
     sleep_ms(10);
 
-    // Drain FIFO before reset
+    // Drain any stale RX before the reset
     while (uart_is_readable(TARGET_UART_ID))
         uart_getc(TARGET_UART_ID);
 
-    // Pulse nRST — system reset preserves FPB. Match JG: 50ms low, drive high.
-    gpio_init(reset_pin);
-    gpio_set_dir(reset_pin, GPIO_OUT);
-    gpio_put(reset_pin, 0);
-    sleep_ms(50);
-    gpio_put(reset_pin, 1);       // drive HIGH (do not release to pull-up)
-    sleep_ms(100);                // settle before reading, like JG's time.sleep(0.1)
+    {
+        // Stage 2 must NOT be a brownout: a power dip is a COLD reset that zeroes the
+        // FPB (FP_CTRL/comparators) stage 1 armed, so the reset-vector remap is lost and
+        // the core boots the real (blank) flash vector -> hardfault. A warm nRST pin pulse
+        // re-boots the core from flash (BOOT0=0 now) while the debug/FPB domain — and SRAM —
+        // are preserved, so the reset-vector fetch is remapped to the stage-2 pointer.
+        gpio_set_mask(POWER_MASK);          // rail stays up — warm reset only
+        gpio_init(reset_pin);
+        gpio_set_dir(reset_pin, GPIO_OUT);
+        gpio_put(reset_pin, 0);             // assert nRST (warm)
+        sleep_ms(20);
+        gpio_put(reset_pin, 1);             // drive high
+        sleep_ms(50);
+        gpio_set_dir(reset_pin, GPIO_IN);   // release to pull-up
+        gpio_pull_up(reset_pin);
+    }
+
+    uart_cli_send("[6] Receiving flash dump via UART...\r\n");
 
     // Helper: receive exactly n bytes with timeout, returns bytes received
     #define BYPASS_TIMEOUT_US 5000000  // 5 second total timeout
     #define BYPASS_BYTE_TIMEOUT_US 500000  // 500ms idle = give up
 
+    // TEMP: NO re-init, NO settle — poll GP5 FR immediately & continuously for 4s
+    // (stage2's flood is brief and happens right after nRST release).
+    {
+        // PASSIVE 6s: touch NOTHING on the target (no UART reads, no GPIO) so we
+        // can tell (on the FTDI) whether the target flood is stopped BY THE PICO
+        // or dies on its own. Then drain whatever the FIFO holds.
+        uart_cli_printf("[PASSIVE] 6s idle (no pico activity on target)...\r\n");
+        sleep_ms(1500);
+
+        // === Talk to the lolwheel rootshell: 256000 8N1, send a flash-read, capture ===
+        {
+            uart_mux_set_line(UART_OWNER_TARGET, 256000, 8, UART_PARITY_NONE, 1);
+            uart_set_irq_enables(TARGET_UART_ID, false, false);
+            uart_hw_t *h2 = uart_get_hw(TARGET_UART_ID);
+            while (!(h2->fr & (1u<<4))) (void)h2->dr;  // drain greeting leftovers
+            const char *cmd = "R 08000000 00000010\r";
+            for (const char *p=cmd; *p; p++) { while (h2->fr & (1u<<5)); h2->dr = *p; }
+            uart_cli_send("[SHELL] sent 'R 08000000 00000010' @256000; reply:\r\n    ");
+            uint32_t got=0, col=0; uint64_t te=time_us_64()+3000000;
+            while (time_us_64()<te) {
+                if (!(h2->fr & (1u<<4))) {
+                    uint8_t c=(uint8_t)(h2->dr&0xFF);
+                    uart_cli_printf("%02X ", c);
+                    if (++col%16==0) uart_cli_send("\r\n    ");
+                    got++;
+                }
+            }
+            uart_cli_printf("\r\n[SHELL] reply %lu bytes\r\n", (unsigned long)got);
+            target_uart_init(4,5,115200);
+        }
+        uart_hw_t *dhw = uart_get_hw(TARGET_UART_ID);
+        uint32_t n=0,col=0;
+        while (!(dhw->fr & (1u<<4)) && n<256) { uint8_t c=(uint8_t)(dhw->dr&0xFF);
+            if(n<32) uart_cli_printf("%02X ",c); n++; }
+        uart_cli_printf("\r\n[PASSIVE] FIFO drained %lu bytes after 6s\r\n",(unsigned long)n);
+
+        // GPIO-input probe on GP5: bypass UART, count edges on the raw pin.
+        gpio_init(TARGET_UART_RX_PIN);
+        gpio_set_dir(TARGET_UART_RX_PIN, GPIO_IN);
+        gpio_pull_up(TARGET_UART_RX_PIN);
+        int last = gpio_get(TARGET_UART_RX_PIN); uint32_t edges=0, samples=0;
+        uint64_t te2 = time_us_64()+2000000;
+        while (time_us_64()<te2) {
+            int v = gpio_get(TARGET_UART_RX_PIN);
+            if (v != last) { edges++; last = v; }
+            samples++;
+        }
+        uart_cli_printf("[GP5] raw-pin edges in 2s: %lu (samples %lu), level now %d\r\n",
+                        (unsigned long)edges,(unsigned long)samples, gpio_get(TARGET_UART_RX_PIN));
+        // restore UART
+        target_uart_init(4,5,115200);
+    }
+
     // --- Wait for "RDP1" header (scan byte-by-byte) ---
+    // Use DIRECT PL011 FR/DR polling (bit4 = RXFE) instead of uart_is_readable:
+    // the scope confirms correct 115200 "RDP1" on GP5 but the SDK readable check
+    // was seen returning empty, so read the hardware FIFO directly.
+    uart_hw_t *tgt_hw = uart_get_hw(TARGET_UART_ID);
+    #define BYP_RX_READY()  (!(tgt_hw->fr & (1u << 4)))
+    #define BYP_RX_BYTE()   ((uint8_t)(tgt_hw->dr & 0xFF))
     uint8_t hdr_state = 0;  // matching "RDP1" character by character
     const char *hdr_str = "RDP1";
     uint64_t rx_start = time_us_64();
@@ -3099,8 +3216,8 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     bool hdr_found = false;
 
     while (!hdr_found) {
-        if (uart_is_readable(TARGET_UART_ID)) {
-            uint8_t c = uart_getc(TARGET_UART_ID);
+        if (BYP_RX_READY()) {
+            uint8_t c = BYP_RX_BYTE();
             last_byte_time = time_us_64();
             if (c == hdr_str[hdr_state]) {
                 hdr_state++;
@@ -3124,13 +3241,13 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     uint8_t cpuid_buf[4];
     for (int i = 0; i < 4; i++) {
         uint64_t t0 = time_us_64();
-        while (!uart_is_readable(TARGET_UART_ID)) {
+        while (!BYP_RX_READY()) {
             if (time_us_64() - t0 > BYPASS_BYTE_TIMEOUT_US) {
                 uart_cli_send("ERROR: Timeout reading CPUID\r\n");
                 goto bypass_cleanup;
             }
         }
-        cpuid_buf[i] = uart_getc(TARGET_UART_ID);
+        cpuid_buf[i] = BYP_RX_BYTE();
     }
     uint32_t cpuid = cpuid_buf[0] | (cpuid_buf[1] << 8) |
                     (cpuid_buf[2] << 16) | (cpuid_buf[3] << 24);
@@ -3198,11 +3315,13 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     uart_cli_printf("\r\nDump complete: %lu bytes received\r\n", rx_total);
 
 bypass_reset:
-    // Reset the target to stop the payload streaming
-    uart_cli_send("[7] Power cycling target...\r\n");
+    // TEMP: leave target running so stage2 keeps sending "RDP1" forever for scope.
+    uart_cli_send("[7] (diag) target left running (sending RDP1 loop)\r\n");
+    if (0) {
     gpio_clr_mask(POWER_MASK);
     sleep_ms(100);
     gpio_set_mask(POWER_MASK);
+    }
 
 bypass_cleanup:
     // Restore boot pins

@@ -128,6 +128,11 @@ typedef struct {
 // Get target info for the currently selected STM32 family
 const stm32_target_info_t *stm32_get_target_info(target_type_t type);
 
+// DEV_ID (DBGMCU_IDCODE[11:0]) identification — one central table so every call
+// site (SWD ID printout, SWD auto-detect, bootloader auto-detect) stays in sync.
+const char   *stm32_chip_name_from_dev_id(uint16_t dev_id);   // part name, "Unknown" if unrecognised
+target_type_t stm32_family_from_dev_id(uint16_t dev_id);      // driveable family, TARGET_NONE if unported
+
 // System State Flags
 typedef struct {
     bool armed;
