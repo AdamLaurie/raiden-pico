@@ -1,10 +1,13 @@
 /*
  * STM32F4 (F411 Black Pill) — STAGE-2 LAUNCH DIAGNOSTIC payload
  *
- * Purpose: answer ONE question — does stage 2 execute at all (RDP0 vs RDP1)?
- * Stage 2 here does NOTHING but blink the on-board blue LED on PC13 at ~4 Hz
- * forever. No UART, no flash read, no FPB reader trick — so a visible blink is
- * unambiguous proof that the FPB reset-vector redirect landed in stage 2.
+ * Purpose: answer — how far does the bypass get (RDP0 vs RDP1)? Observable with
+ * NO debugger (SWD would re-latch the debug domain the brownout detached):
+ *   stage 1 drives PC13 (blue LED) SOLID as its liveness marker;
+ *   stage 2 blinks PC13 at ~4 Hz forever.
+ * So the LED alone reports the state: dark = neither ran, SOLID = stage 1 only,
+ * BLINKING = the FPB reset-vector redirect landed in stage 2. No UART, no flash
+ * read, no FPB reader trick.
  *
  * Same launch contract as rdp_bypass.S, so target_power_bypass() drives it
  * unchanged: upload to 0x20000000, SRAM-boot into the NOP sled -> stage 1
@@ -65,6 +68,24 @@ stage1_start:
     str r1, [r0, #0x0C]
     movs r1, #0x05         /* FP_COMP6: ENABLE + match reset vector @0x04 (literal) */
     str r1, [r0, #0x20]
+
+    /* Stage-1 liveness LED: drive PC13 (blue) SOLID low as the visible "stage 1
+     * ran" marker. This is in-band (no debugger): an SWD read re-latches the debug
+     * domain the brownout detached and would invalidate the RDP1 test, so the LED
+     * is the ONLY safe stage-1 signal. Stage 2 later overrides it with a blink:
+     *   dark = neither ran, SOLID = stage 1 only, BLINKING = stage 2 reached. */
+    ldr r0, =0x40023830    /* RCC_AHB1ENR */
+    ldr r1, [r0]
+    orr r1, r1, #0x4       /* GPIOCEN */
+    str r1, [r0]
+    ldr r0, =0x40020800    /* GPIOC_MODER */
+    ldr r1, [r0]
+    bic r1, r1, #(0x3 << 26)
+    orr r1, r1, #(0x1 << 26)   /* PC13 = general-purpose output */
+    str r1, [r0]
+    ldr r0, =0x40020818    /* GPIOC_BSRR */
+    ldr r1, =(1 << 29)     /* BR13: drive PC13 LOW -> LED ON (solid) */
+    str r1, [r0]
 
 stage1_wait:
     b stage1_wait
