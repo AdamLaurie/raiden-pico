@@ -9,8 +9,13 @@
  * Stage 2 is entered as a FLASH-origin boot, so a DIRECT ldr from 0x08000000 is
  * permitted under RDP1 -> stream it over USART1.
  *
- * Protocol: "RDP1" + CPUID(4 LE) + flash bytes (LE words) from 0x08000000.
- * USART1 PA9 TX, 115200 8N1 @16MHz HSI. Load base 0x20000000, SP 0x20005000.
+ * Protocol (flow-controlled full dump):
+ *   "RDP1" + CPUID(4 LE), then the host paces the dump: each ACK byte it sends
+ *   releases ONE 16-byte chunk (4 LE words) from an incrementing flash address,
+ *   starting at 0x08000000. We block on RX between chunks, so the host never
+ *   overruns and a one-shot header can't be raced past. The host stops ACKing
+ *   when it has enough; we then block harmlessly until the next launch.
+ * USART1 PA9 TX + PA10 RX (AF7), 115200 8N1 @16MHz HSI. Load 0x20000000, SP 0x20005000.
  */
 .syntax unified
 .thumb
@@ -60,7 +65,7 @@ s1_loop:
     bne 1b
     b s1_loop
 
-/* ===== STAGE 2: header + direct flash dump ===== */
+/* ===== STAGE 2: header + CPUID + flow-controlled full-flash dump ===== */
 .align 2
 stage2_start:
     ldr sp, =0x20005000
@@ -71,9 +76,10 @@ stage2_start:
     ldr r0, =0xB2B2B2B2
     ldr r1, =0x2000FF04
     str r0, [r1]
-    bl usart_init                /* r4 = USART1 base */
-send_all:
-    /* header "RDP1" (re-sent each pass so the host's scan can't miss a one-shot) */
+    bl usart_init                /* r4 = USART1 base (TX + RX) */
+    /* header "RDP1" + CPUID, sent ONCE; then we block for the host's first ACK.
+       The host has unlimited time to scan the header + read CPUID before ACKing,
+       so a one-shot can't be missed and nothing overruns. */
     movs r0, #0x52
     bl uart_send_byte
     movs r0, #0x44
@@ -82,24 +88,28 @@ send_all:
     bl uart_send_byte
     movs r0, #0x31
     bl uart_send_byte
-    /* CPUID @ 0xE000ED00 */
-    ldr r6, =0xE000ED00
+    ldr r6, =0xE000ED00          /* CPUID @ 0xE000ED00 */
     ldr r3, [r6]
     bl send_word
-    /* dump flash 0x08000000 .. +0x200 (512 bytes), direct ldr (flash-origin) */
+    /* Flow-controlled dump: each host ACK byte releases one 16-byte chunk
+       (4 LE words) from an incrementing flash address. Direct ldr (flash-origin
+       boot => RDP1 permits it on this family). */
     ldr r5, =0x08000000
-    ldr r7, =0x08000200
-dump_loop:
+dump_chunk:
+    bl uart_recv_byte            /* wait for host ACK */
     ldr r3, [r5]
     bl send_word
     adds r5, r5, #4
-    cmp r5, r7
-    blo dump_loop
-    /* ~100ms gap, then resend the whole frame forever */
-    ldr r2, =1600000
-7:  subs r2, #1
-    bne 7b
-    b send_all
+    ldr r3, [r5]
+    bl send_word
+    adds r5, r5, #4
+    ldr r3, [r5]
+    bl send_word
+    adds r5, r5, #4
+    ldr r3, [r5]
+    bl send_word
+    adds r5, r5, #4
+    b dump_chunk
 
 /* send r3 as 4 bytes LE; clobbers r0-r1 (r3 preserved by caller need not) */
 send_word:
@@ -131,15 +141,19 @@ usart_init:
     movs r3, #2000
 4:  subs r3, #1
     bne 4b
-    ldr r0, =0x40020000
+    ldr r0, =0x40020000          /* GPIOA MODER: PA9 TX + PA10 RX = AF */
     ldr r1, [r0]
     bic r1, r1, #(0x3 << 18)
     orr r1, r1, #(0x2 << 18)
+    bic r1, r1, #(0x3 << 20)
+    orr r1, r1, #(0x2 << 20)
     str r1, [r0]
-    ldr r0, =0x40020024
+    ldr r0, =0x40020024          /* GPIOA AFRH: PA9 + PA10 = AF7 (USART1) */
     ldr r1, [r0]
     bic r1, r1, #(0xF << 4)
     orr r1, r1, #(0x7 << 4)
+    bic r1, r1, #(0xF << 8)
+    orr r1, r1, #(0x7 << 8)
     str r1, [r0]
     ldr r0, =0x40020800
     ldr r1, [r0]
@@ -149,8 +163,8 @@ usart_init:
     ldr r0, =0x40011008
     movs r1, #0x8B
     str r1, [r0]
-    ldr r0, =0x4001100C
-    movw r1, #0x2008
+    ldr r0, =0x4001100C          /* CR1 = UE | TE | RE */
+    movw r1, #0x200C
     str r1, [r0]
     ldr r4, =0x40011000
     bx lr
@@ -165,6 +179,16 @@ uart_send_byte:
     subs r2, #1
     bne 5b
 6:  str r0, [r4, #4]
+    bx lr
+
+/* wait for RXNE (SR bit5), return byte in r0; blocks until the host sends.
+   clobbers r1. This is the flow-control gate — one ACK per 16-byte chunk. */
+uart_recv_byte:
+8:  ldr r1, [r4]
+    tst r1, #0x20
+    beq 8b
+    ldr r0, [r4, #4]
+    and r0, r0, #0xFF
     bx lr
 
 .pool

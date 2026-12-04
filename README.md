@@ -572,7 +572,13 @@ wired to GP12, so the firmware keeps the bench safe.
 
 **`TARGET GLITCH BYPASS [attempts] [count] [voltage_mv]`** - RDP1 flash dump via FPB redirect [STM32F1/F4]
 - Two-stage attack: POR glitch → FPB redirect → UART flash dump at 115200 baud
-- Default: 20 attempts, full flash size
+- Default: 20 attempts, `count` = bytes to dump (0 = full flash size)
+- **Flow-controlled full dump:** stage 2 sends `RDP1` + CPUID once, then streams
+  the flash one 16-byte chunk per host ACK — the payload blocks between chunks, so
+  the host never overruns the FIFO and the complete dump comes out clean (no dropped
+  tail past ~256 B as the old free-running stream had). The on-screen hex+ASCII is
+  host-paced; a full 512 KB dump takes ~1–2 min. Needs the host→target UART wire
+  (Pico GP4 → target USART1 RX / PA10) for the ACK.
 - `voltage_mv` (0–3300): use this glitch depth directly and **skip the sweep** —
   establish it once with `TARGET GLITCH SWEEP` (its optimal threshold), then
   re-apply it every run without re-sweeping. Omit (or 0) to auto-sweep as before.
@@ -1023,7 +1029,7 @@ BOR threshold: ~0.76V
 Calibration saved: optimal threshold=0.81V
 ```
 
-The saved threshold (0.81V — the lowest still-retaining row) is what gets passed automatically to `TARGET GLITCH BYPASS`/`PAYLOAD` for the attack glitch.
+The calibration saves **one step up from the lowest still-retaining row** — the brief-overshoot operating point that cold-boots cleanly instead of lingering below the retention floor and wiping SRAM — and passes it automatically to `TARGET GLITCH BYPASS`/`PAYLOAD` for the attack glitch. (The capture above predates the one-step-up change, so it shows the lowest row, 0.81V, selected directly.)
 
 #### Wiring
 

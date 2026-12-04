@@ -780,7 +780,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("\r\n");
 
     } else if (strcmp(parts->parts[0], "VERSION") == 0) {
-        uart_cli_send("Raiden Pico Glitcher v0.27\r\n");
+        uart_cli_send("Raiden Pico Glitcher v0.28\r\n");
     } else if (strcmp(parts->parts[0], "STATUS") == 0) {
         glitch_config_t *cfg = glitch_get_config();
         system_flags_t *flags = glitch_get_flags();
@@ -2010,6 +2010,9 @@ void command_parser_execute(cmd_parts_t *parts) {
                     uart_cli_send("Bootloader not synced — running TARGET SYNC...\r\n");
                     if (!target_bl_sync_sequence(115200, 12000, 500, 5)) {
                         api_error("ERROR: Auto-sync failed — check wiring and target power\r\n");
+                        if (target_is_stm32(target_get_type()))
+                            uart_cli_send("HINT: target may need a reboot (power-cycle) if at RDP1 — "
+                                          "SWD activity latches the ROM bootloader out until a POR\r\n");
                         goto api_response;
                     }
                 }

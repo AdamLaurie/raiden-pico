@@ -3343,85 +3343,6 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     #define BYPASS_TIMEOUT_US 5000000  // 5 second total timeout
     #define BYPASS_BYTE_TIMEOUT_US 500000  // 500ms idle = give up
 
-    // === STAGE-2 DETECTOR (fast, deterministic, in-band — NO SWD) ===
-    // In-band proof that stage 2 ran at RDP1 (SWD would re-latch the debug domain).
-    // 1.5s UART scan for the "RDP1" marker @115200, then 1.5s raw GP5 edge count.
-    // A found marker OR continuous edges == target is transmitting == stage 2 RAN.
-    {
-        uart_hw_t *d = uart_get_hw(TARGET_UART_ID);
-        // DIAG: count + show the "stale" bytes stage 2 emitted before this scan.
-        // A stage 2 that faults (e.g. on an RDP1-blocked flash read) still sends its
-        // RDP1+CPUID header first; those land in the FIFO and show up here, proving
-        // stage 2 DID run and pinning the fault to what comes after the header.
-        { uint8_t pre[16]; uint32_t pn = 0;
-          while (!(d->fr & (1u << 4))) { uint8_t pc = (uint8_t)(d->dr & 0xFF); if (pn < 16) pre[pn] = pc; pn++; }
-          uart_cli_printf("STAGE2-PREDRAIN: %lu bytes:", (unsigned long)pn);
-          for (uint32_t j = 0; j < pn && j < 16; j++) uart_cli_printf(" %02X", pre[j]);
-          uart_cli_send("\r\n"); }
-        static const char mk[4] = { 'R','D','P','1' };
-        uint8_t st = 0; bool marker = false; uint32_t ubytes = 0;
-        uint64_t te = time_us_64() + 1500000;
-        while (time_us_64() < te) {
-            if (!(d->fr & (1u << 4))) {
-                uint8_t c = (uint8_t)(d->dr & 0xFF); ubytes++;
-                if (c == (uint8_t)mk[st]) { if (++st == 4) { marker = true; break; } }
-                else st = (c == 'R') ? 1 : 0;
-            }
-        }
-        if (marker) {
-            // Stage 2 ran. DUMPER payload (rdp_bypass_fpbdump.S): capture the frame
-            // it streams — CPUID(4 LE) then flash bytes (LE) from 0x08000000. Read
-            // directly from the PL011 FIFO with a 400ms idle timeout; 512B diagnostic
-            // cap. (For the fpbtest marker payload, revert this branch to verdict-only
-            // — it would misread the forever-"RDP1" loop as a bogus CPUID/dump.)
-            uart_cli_printf("STAGE2-DETECT: gp5_edges=0 uart_bytes=%lu marker=RDP1 => stage2 RAN\r\n",
-                            (unsigned long)ubytes);
-            uint8_t cp[4]; int ci = 0; uint64_t tcp = time_us_64();
-            while (ci < 4 && time_us_64() - tcp < 1000000) {
-                if (!(d->fr & (1u << 4))) { cp[ci++] = (uint8_t)(d->dr & 0xFF); tcp = time_us_64(); }
-            }
-            if (ci == 4)
-                uart_cli_printf("  CPUID=0x%08lX\r\n",
-                                (unsigned long)(cp[0]|(cp[1]<<8)|(cp[2]<<16)|((uint32_t)cp[3]<<24)));
-            uint32_t addr = 0x08000000, n = 0; uint8_t lb[16]; uint32_t lp = 0;
-            uint64_t tb = time_us_64();
-            while (n < 512 && time_us_64() - tb < 400000) {
-                if (!(d->fr & (1u << 4))) {
-                    lb[lp++] = (uint8_t)(d->dr & 0xFF); n++; tb = time_us_64();
-                    if (lp == 16) {
-                        uart_cli_printf("  0x%08lX:", (unsigned long)addr);
-                        for (uint32_t j = 0; j < 16; j++) uart_cli_printf(" %02X", lb[j]);
-                        uart_cli_send("\r\n"); addr += 16; lp = 0;
-                    }
-                }
-            }
-            if (lp) {
-                uart_cli_printf("  0x%08lX:", (unsigned long)addr);
-                for (uint32_t j = 0; j < lp; j++) uart_cli_printf(" %02X", lb[j]);
-                uart_cli_send("\r\n");
-            }
-            uart_cli_printf("  DUMP: %lu flash bytes => FLASH-READ %s\r\n",
-                            (unsigned long)n, n ? "OK" : "FAILED");
-            target_uart_init(4, 5, 115200);
-            goto bypass_cleanup;
-        }
-        // marker not found: raw-edge fallback (stage1 S1 would also make edges, so
-        // only the distinct RDP1 marker above proves stage 2).
-        gpio_init(TARGET_UART_RX_PIN);
-        gpio_set_dir(TARGET_UART_RX_PIN, GPIO_IN);
-        gpio_pull_up(TARGET_UART_RX_PIN);
-        int last = gpio_get(TARGET_UART_RX_PIN); uint32_t edges = 0;
-        uint64_t te2 = time_us_64() + 1500000;
-        while (time_us_64() < te2) {
-            int v = gpio_get(TARGET_UART_RX_PIN);
-            if (v != last) { edges++; last = v; }
-        }
-        target_uart_init(4, 5, 115200);
-        uart_cli_printf("STAGE2-DETECT: gp5_edges=%lu uart_bytes=%lu marker=none => stage2 did-NOT-run\r\n",
-                        (unsigned long)edges, (unsigned long)ubytes);
-        goto bypass_cleanup;
-    }
-
     // --- Wait for "RDP1" header (scan byte-by-byte) ---
     // Use DIRECT PL011 FR/DR polling (bit4 = RXFE) instead of uart_is_readable:
     // the scope confirms correct 115200 "RDP1" on GP5 but the SDK readable check
@@ -3481,67 +3402,63 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     else
         uart_cli_send("\r\n");
 
-    // --- Stream flash data, printing as we receive ---
+    // --- Stream flash, host-paced: each ACK (0x06) releases one 16-byte chunk
+    //     from the payload, which blocks on RX between chunks. The FIFO never
+    //     overruns, so we can hex+ASCII print each line at our leisure — this is
+    //     what makes the full 512 KB dump reliable (no flow-control race, no
+    //     dropped tail the free-running stream used to lose past ~256 B). ---
     uart_cli_send("\r\n=== RDP1 BYPASS — FLASH DUMP ===\r\n");
-    uart_cli_printf("Dumping %lu bytes from 0x08000000:\r\n", dump_bytes);
+    uart_cli_printf("Dumping %lu bytes from 0x08000000 (ACK-paced)...\r\n", dump_bytes);
 
     uint32_t rx_total = 0;
     uint8_t line_buf[16];
-    uint32_t line_pos = 0;
+    bool dump_ok = true;
 
     while (rx_total < dump_bytes) {
+        uint32_t want = dump_bytes - rx_total;
+        if (want > 16) want = 16;
+
+        uart_putc_raw(TARGET_UART_ID, 0x06);   // ACK -> release next 16-byte chunk
+
+        uint32_t got = 0;
         uint64_t t0 = time_us_64();
-        while (!uart_is_readable(TARGET_UART_ID)) {
-            if (time_us_64() - t0 > BYPASS_BYTE_TIMEOUT_US) {
-                // Flush partial line
-                if (line_pos > 0) {
-                    uint32_t line_addr = 0x08000000 + rx_total - line_pos;
-                    uart_cli_printf("0x%08lX:", line_addr);
-                    for (uint32_t j = 0; j < line_pos; j++)
-                        uart_cli_printf(" %02X", line_buf[j]);
-                    for (uint32_t j = line_pos; j < 16; j++)
-                        uart_cli_send("   ");
-                    uart_cli_send("  ");
-                    for (uint32_t j = 0; j < line_pos; j++) {
-                        char c = line_buf[j];
-                        uart_cli_printf("%c", (c >= 32 && c <= 126) ? c : '.');
-                    }
-                    uart_cli_send("\r\n");
-                }
-                uart_cli_printf("\r\nERROR: Timeout after %lu of %lu bytes\r\n", rx_total, dump_bytes);
-                goto bypass_reset;
+        while (got < want) {
+            if (BYP_RX_READY()) {
+                line_buf[got++] = BYP_RX_BYTE();
+                t0 = time_us_64();
+            } else if (time_us_64() - t0 > BYPASS_BYTE_TIMEOUT_US) {
+                dump_ok = false;
+                break;
             }
         }
-        line_buf[line_pos++] = uart_getc(TARGET_UART_ID);
-        rx_total++;
 
-        if (line_pos == 16 || rx_total == dump_bytes) {
-            uint32_t line_addr = 0x08000000 + rx_total - line_pos;
-            uart_cli_printf("0x%08lX:", line_addr);
-            for (uint32_t j = 0; j < line_pos; j++)
-                uart_cli_printf(" %02X", line_buf[j]);
-            for (uint32_t j = line_pos; j < 16; j++)
-                uart_cli_send("   ");
-            uart_cli_send("  ");
-            for (uint32_t j = 0; j < line_pos; j++) {
-                char c = line_buf[j];
-                uart_cli_printf("%c", (c >= 32 && c <= 126) ? c : '.');
-            }
-            uart_cli_send("\r\n");
-            line_pos = 0;
+        uint32_t line_addr = 0x08000000 + rx_total;
+        uart_cli_printf("0x%08lX:", (unsigned long)line_addr);
+        for (uint32_t j = 0; j < got; j++) uart_cli_printf(" %02X", line_buf[j]);
+        for (uint32_t j = got; j < 16; j++) uart_cli_send("   ");
+        uart_cli_send("  ");
+        for (uint32_t j = 0; j < got; j++) {
+            char c = line_buf[j];
+            uart_cli_printf("%c", (c >= 32 && c <= 126) ? c : '.');
+        }
+        uart_cli_send("\r\n");
+
+        rx_total += got;
+        if (!dump_ok) {
+            uart_cli_printf("\r\nERROR: timeout after %lu of %lu bytes\r\n",
+                            (unsigned long)rx_total, (unsigned long)dump_bytes);
+            break;
         }
     }
 
-    uart_cli_printf("\r\nDump complete: %lu bytes received\r\n", rx_total);
+    if (dump_ok)
+        uart_cli_printf("\r\nDump complete: %lu bytes received\r\n", (unsigned long)rx_total);
 
-bypass_reset:
-    // TEMP: leave target running so stage2 keeps sending "RDP1" forever for scope.
-    uart_cli_send("[7] (diag) target left running (sending RDP1 loop)\r\n");
-    if (0) {
+    // Power-cycle the target out of the (now blocked) dump loop to a clean boot.
     gpio_clr_mask(POWER_MASK);
     sleep_ms(100);
     gpio_set_mask(POWER_MASK);
-    }
+    target_uart_init(4, 5, 115200);
 
 bypass_cleanup:
     // Restore boot pins
