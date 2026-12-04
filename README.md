@@ -1354,6 +1354,55 @@ One peripheral has one baud/format/FIFO, so ownership is arbitrated (`src/uart_m
 - **GPIO 26** - ADC power monitor (voltage sense for glitch detection)
 - **GPIO 27** - ADC shunt current monitor (trace capture via ADC1)
 
+#### Target wiring — STM32F407 "F4VE" board (JL-32), 20-pin ARM JTAG
+
+Bench wiring for the SRAM-boot FPB RDP1 bypass against an STM32F407VET6 F4VE board.
+SWDIO/SWCLK/**nRST**/GND all come off the board's **20-pin ARM JTAG header** (pin 1 is
+marked); USART1, BOOT0/1 and power come off the GPIO headers. The payload is F4-generic
+(USART1 **PA9** TX, HSI 16 MHz, load `0x20000000`, SP `0x20005000`) — identical to the
+F411 Black Pill flow, only the target pin access differs.
+
+```
+  Raiden Pico (RP2350)                 STM32F407VET6  "F4VE"
+  ────────────────────                 ─────────────────────
+  GP18  SWDIO  ──────────────────────▶ JTAG pin 7   (TMS/SWDIO = PA13)
+  GP17  SWCLK  ──────────────────────▶ JTAG pin 9   (TCK/SWCLK = PA14)
+  GP15  nRST   ──────────────────────▶ JTAG pin 15  (nSRST)        ← warm-reset launch
+  GND          ══════════════════════  JTAG pin 20  (any even pin = GND)
+
+  GP5   UART RX ◀───────────────────── PA9   (USART1_TX)   GPIO header  ← stage-2 exfil
+  GP4   UART TX ─────────────────────▶ PA10  (USART1_RX)   GPIO header  ← bootloader cmds
+  GP13  BOOT0  ──────────────────────▶ BOOT0  (pull the B0 jumper, drive the MCU side)
+  GP14  BOOT1  ──────────────────────▶ PB2    (BOOT1)      GPIO header
+  GP10 ┐
+  GP11 ┤ 3V3  ──────────────────────▶ 3V3 rail  (ganged supply/brownout — USB DISCONNECTED)
+  GP12 ┘       (POWER_MASK, INTERNAL mode: 3×12 mA, tied together at the target rail)
+  GP26  sense  ──────────────────────▶ 3V3 rail  (ADC dip sense)
+```
+
+Standard 20-pin ARM JTAG pinout (odd row): `1` VTref(3V3) · `3` nTRST · `5` TDI ·
+`7` SWDIO · `9` SWCLK · `11` RTCK · `13` SWO · `15` **nSRST** · `17` NC · `19` VCC.
+All even pins (`4`–`20`) are GND; `2` is VCC.
+
+Board-specific notes (differ from the F411 Black Pill):
+
+- **Power is the ganged GP10/11/12 group** (INTERNAL mode, `POWER_MASK`, 3×12 mA) — tie all
+  three together into the 3V3 net; GP10 alone can't source/sink the rail and the PIO dip
+  expects the full group. Inject with **USB disconnected**: the onboard AMS1117 regulator (and
+  USB-5V) will hold the rail up and defeat the brownout POR. Do **not** power through JTAG
+  pin 1 (VTref) — keep the brownout on the real 3V3 net.
+- **VDDA + two VCAP caps add rail capacitance**, so the sweep threshold/off-time will not
+  match the F411's 1.29 V / ~98 µs — let the sweep auto-calibrate (allow a wider range).
+- **Keep both VCAP caps** (2.2 µF each, LQFP100 F407) — BYPASS needs large VCAP for SRAM
+  retention through the launch POR.
+- **No PC13 LED** on this board (LEDs are elsewhere), so there is no blink tell — the liveness
+  signal is the in-band `STAGE1/STAGE2-DETECT` UART markers on PA9, which is all the attack needs.
+- **No onboard ST-LINK** — nothing to isolate; the Pico is the only debugger.
+
+Verify `GP15→nRST` is live before touching RDP: `TARGET REBOOT` / `TARGET SYNC` must *actually
+sync* the bootloader, not merely print "reset executed" (the firmware prints that even when nRST
+is unwired — a known trap).
+
 ### EXTERNAL Power / Crowbar Mode
 
 When the GP10/11/12 group is switched to EXTERNAL mode (`TARGET POWER EXT`), the
