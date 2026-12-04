@@ -235,3 +235,29 @@ Follow-ups:
   brief-overshoot operating point automatically (v0.27).
 - Optional seal (not yet done): re-check swd rdp = L1 + BL READ NACK AFTER a dump to
   rule out any silent downgrade.
+
+
+SWEEP CALIBRATION on the F407 @ RDP1 (v0.27):
+- BOR is confirmed OFF (SWD OPT: FLASH_OPTR=0x0FFFBBED, BOR_LEV=11=off; RDP=0xBB=L1).
+- The retention sweep at RDP1 reports NRST=Y across the whole upper range (2.50->1.78V)
+  with "BOR@~2.82V" — but BOR is off and the bor_adc sits up near idle, so this looks
+  like a FALSE / coupled NRST detection at RDP1 (NRST reads low as the rail starts to
+  drop), NOT a genuine POR. Likely the core left halted-under-reset by the sweep's
+  swd_halt, or an RDP1 boot/reset state. (First sweep at RDP0 saw a real reset only at
+  ~1.7V — the discrepancy is this artifact.) Open, non-blocking.
+- Consequence: the upper-window "resets" are not clean PORs, so the MIDPOINT calibration
+  pick (2.14V -> Vmin 1.91V) failed to launch stage 1. Only a genuinely deep dip near the
+  window bottom gives a real reset. FIX (v0.27): calibration now picks ONE STEP UP from
+  the window bottom instead of the midpoint (1.86V vs the 1.78V bottom). Bench-validated:
+  SWEEP -> ~1.86V -> BYPASS launches (STAGE1 S1 + dump). Ground truth is STAGE1-DETECT,
+  not the sweep NRST column.
+
+TODO (research): can we SET BOR during an RDP1 session? STM32F4 permits option-byte
+programming at RDP1 (changing BOR_LEV / WRP is allowed; only RDP1->RDP0 triggers the
+mass erase). If we can raise BOR_LEV to ~2.1-2.7V while locked, the reset would fire
+ABOVE the retention floor -> a clean, well-separated reset-with-retention window ->
+more reliable launch without relying on the deep-dip + dwell overshoot. Verify:
+(1) swd_stm32 option-byte write path works at RDP1 (opt_unlock + OPTCR write + OPTSTRT
+reload), (2) BOR_LEV actually changes (re-read SWD OPT), (3) re-sweep shows the window
+lift above the floor, (4) BYPASS still launches. Would also let us drop/relax the
+one-step-up heuristic for BOR-on parts.

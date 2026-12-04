@@ -1899,6 +1899,11 @@ static bool power_group_glitch_blocked(void) {
 // Optimal threshold: highest sweep threshold where BOR triggered AND SRAM survived
 static float sweep_optimal_thresh = 0;
 static bool sweep_calibrated = false;
+// Post-threshold brownout hold the BYPASS launch applies (the "dwell"): a brief
+// overshoot just into reset that keeps time-below-floor short so SRAM survives.
+// Default 50us = the historical hardcoded value; the short-dwell 2nd pass of the
+// retention sweep may refine it to the shortest dwell that resets AND retains.
+static uint32_t sweep_optimal_dwell_us = 50;
 
 static void adc_power_init(void) {
     adc_init();
@@ -2355,24 +2360,162 @@ void target_power_sweep(void) {
         uart_cli_send("\r\nBOR not triggered during sweep\r\n");
     }
 
-    // Derive optimal glitch threshold from sweep results
-    // Viable range = thresholds where BOR triggered AND SRAM fully survived.
-    // Lowest viable is the most aggressive (closest to SRAM corruption);
-    // highest viable barely trips BOR. Pick the midpoint for reliability.
+    // Derive optimal glitch threshold from sweep results.
+    // Viable range = thresholds where reset triggered AND SRAM fully survived.
+    // Do NOT pick the midpoint: with BOR set above the retention floor, the reset
+    // is asserted only while the rail is below the BOR level, so a shallow (mid-
+    // range) dip gives too BRIEF a reset for a clean cold boot from SRAM and stage 1
+    // never launches (observed on the F407: midpoint 2.14V -> Vmin 1.91V ->
+    // stage1 did-NOT-run). The deep end stays below BOR longer -> longer, clean
+    // reset -> reliable launch. The very bottom sits one step from the SRAM-
+    // corruption cliff, so pick ONE STEP UP from the window bottom: the working
+    // deep end, with a step of retention margin.
     {
-        float vmin = 0, vmax = 0;
-        for (uint32_t i = 0; i < result_count; i++) {
+        uint32_t lo_thr = 0, oneup_thr = 0;   // ADC counts
+        for (uint32_t i = 0; i < result_count; i++)
             if (results[i].nrst && results[i].good == SRAM_TEST_WORDS) {
-                float v = results[i].thresh * 3.3f / 4095.0f;
-                if (vmin == 0 || v < vmin) vmin = v;
-                if (v > vmax) vmax = v;
+                uint32_t t = results[i].thresh;
+                if (lo_thr == 0 || t < lo_thr) lo_thr = t;
+            }
+        if (lo_thr > 0) {
+            // Smallest viable threshold strictly above the bottom = one step up.
+            for (uint32_t i = 0; i < result_count; i++)
+                if (results[i].nrst && results[i].good == SRAM_TEST_WORDS) {
+                    uint32_t t = results[i].thresh;
+                    if (t > lo_thr && (oneup_thr == 0 || t < oneup_thr)) oneup_thr = t;
+                }
+            uint32_t pick = oneup_thr ? oneup_thr : lo_thr;  // only one viable row -> use it
+            sweep_optimal_thresh = pick * 3.3f / 4095.0f;
+            sweep_calibrated = true;
+            uart_cli_printf("\r\nCalibration saved: optimal threshold=%.2fV (one step up from window bottom %.2fV)\r\n",
+                            sweep_optimal_thresh, lo_thr * 3.3f / 4095.0f);
+        }
+    }
+
+    // === Short-dwell second pass ===============================================
+    // The primary pass gates with NO post-threshold hold, so to trip a reset it
+    // must gate DEEP — a slow single-pin ramp that lingers below the SRAM-retention
+    // floor the whole way down and wipes SRAM before the core resets. That can leave
+    // NO reset-with-retention window at all (e.g. F407: reset only at Vmin<=1.69V,
+    // 0/256 there, while 1.77V retains but never resets). The real BYPASS launch
+    // instead gates SHALLOW (at the floor) and adds a brief post-threshold DWELL:
+    // the rail overshoots just into reset and recovers fast, so time-below-floor is
+    // short and SRAM survives (F407: gate 1.80V + 50us -> Vmin 1.59V, reset AND
+    // retained). So when the primary pass found no window, re-probe that operating
+    // point here — fix the gate at the retention floor and sweep the post-threshold
+    // dwell from short upward, taking the SHORTEST dwell that resets AND retains.
+    if (!sweep_calibrated) {
+        // Floor = highest Vmin that fully retained and did NOT reset.
+        uint32_t floor_thresh = 0; float floor_v = 0;
+        for (uint32_t i = 0; i < result_count; i++) {
+            if (!results[i].nrst && results[i].good == SRAM_TEST_WORDS) {
+                float v = results[i].vmin_raw * 3.3f / 4095.0f;
+                if (v > floor_v) { floor_v = v; floor_thresh = results[i].thresh; }
             }
         }
-        if (vmin > 0) {
-            sweep_optimal_thresh = (vmin + vmax) / 2.0f;
-            sweep_calibrated = true;
-            uart_cli_printf("\r\nCalibration saved: optimal threshold=%.2fV (midpoint of %.2f-%.2fV viable range)\r\n",
-                            sweep_optimal_thresh, vmin, vmax);
+        if (floor_thresh == 0) {
+            uart_cli_send("\r\nShort-dwell 2nd pass skipped: no clean-retention floor in pass 1\r\n");
+        } else {
+            static const uint32_t dwell_sched[] = { 10, 20, 40, 60, 100, 150, 200, 300 };
+            const uint32_t n_dwell = sizeof(dwell_sched) / sizeof(dwell_sched[0]);
+            uart_cli_printf("\r\n=== Short-dwell 2nd pass (gate %.2fV, sweeping post-thresh dwell) ===\r\n",
+                            floor_thresh * 3.3f / 4095.0f);
+            uart_cli_send("Dwell(us)  Vmin(V)  NRST  Retained\r\n");
+            uart_cli_send("---------  -------  ----  --------\r\n");
+            uint32_t sd_corrupt = 0;
+            for (uint32_t di = 0; di < n_dwell; di++) {
+                uint32_t dwell = dwell_sched[di];
+
+                // SWD connect + halt + write pattern (retry once with a power cycle).
+                swd_init();
+                bool ok = false;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (swd_connect() && swd_halt() &&
+                        sram_test_write_pattern(sram_base) == 0) { ok = true; break; }
+                    swd_deinit();
+                    gpio_clr_mask(POWER_MASK); sleep_ms(200);
+                    gpio_set_mask(POWER_MASK); sleep_ms(200);
+                    swd_init();
+                }
+                if (!ok) {
+                    swd_deinit();
+                    uart_cli_printf("  %5lu     setup-FAIL\r\n", (unsigned long)dwell);
+                    continue;
+                }
+                swd_deinit();
+                gpio_init(reset_pin);
+                gpio_set_dir(reset_pin, GPIO_IN);
+                gpio_pull_up(reset_pin);
+
+                // Glitch: gate POWER_PIN1 to the floor, hold `dwell` us, restore —
+                // mirrors the BYPASS brownout branch exactly (same discharge, same
+                // post-threshold dwell semantics) so a hit here is attack-usable.
+                nrst_irq_arm();
+                gpio_set_dir(POWER_PIN2, GPIO_IN); gpio_set_dir(POWER_PIN3, GPIO_IN);
+                gpio_disable_pulls(POWER_PIN2); gpio_disable_pulls(POWER_PIN3);
+                adc_select_input(ADC_POWER_CHAN);
+                uint16_t vmin_raw = 4095; bool thr = true;
+                uint64_t t0 = time_us_64();
+                gpio_clr_mask(1u << POWER_PIN1);
+                while (true) {
+                    uint16_t val = adc_read();
+                    if (val < vmin_raw) vmin_raw = val;
+                    if (val <= floor_thresh) break;
+                    if (time_us_64() - t0 > 500000) { thr = false; break; }
+                }
+                if (thr) {
+                    uint64_t de = time_us_64() + dwell;
+                    while (time_us_64() < de) {
+                        uint16_t val = adc_read();
+                        if (val < vmin_raw) vmin_raw = val;
+                    }
+                }
+                gpio_set_dir(POWER_PIN2, GPIO_OUT); gpio_set_dir(POWER_PIN3, GPIO_OUT);
+                gpio_set_mask(POWER_MASK);
+                bool nrst = false;
+                for (int i = 0; i < 5000; i++) {
+                    if (!gpio_get(reset_pin)) { nrst = true; break; }
+                    sleep_us(10);
+                }
+                nrst_irq_disarm();
+                if (!nrst && nrst_irq_fired) nrst = true;
+                sleep_ms(50);
+
+                // Read back retention.
+                swd_init();
+                int good = -1;
+                if (swd_connect() && swd_halt())
+                    good = sram_test_read_pattern(sram_base);
+                swd_deinit();
+
+                uart_cli_printf("  %5lu     %.2fV    %s   ",
+                                (unsigned long)dwell, vmin_raw * 3.3f / 4095.0f,
+                                nrst ? "Y" : "N");
+                if (good < 0) uart_cli_send("FAIL\r\n");
+                else          uart_cli_printf("%d/%d\r\n", good, SRAM_TEST_WORDS);
+
+                if (good < 0) {   // recover a wedged target
+                    gpio_clr_mask(POWER_MASK); sleep_ms(200);
+                    gpio_set_mask(POWER_MASK); sleep_ms(200);
+                }
+
+                // Shortest dwell that resets AND fully retains wins.
+                if (nrst && good == SRAM_TEST_WORDS) {
+                    sweep_optimal_thresh = floor_thresh * 3.3f / 4095.0f;
+                    sweep_optimal_dwell_us = dwell;
+                    sweep_calibrated = true;
+                    uart_cli_printf("Calibration saved: threshold=%.2fV, dwell=%luus (short-dwell 2nd pass)\r\n",
+                                    sweep_optimal_thresh, (unsigned long)dwell);
+                    break;
+                }
+                if (good >= 0 && good < SRAM_TEST_WORDS && ++sd_corrupt >= 8) {
+                    uart_cli_send("*** 8 corruption events, stopping 2nd pass ***\r\n");
+                    break;
+                }
+                sleep_ms(200);
+            }
+            if (!sweep_calibrated)
+                uart_cli_send("Short-dwell 2nd pass: no reset-with-retention dwell found\r\n");
         }
     }
 
@@ -3092,7 +3235,10 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
                 if (time_us_64() - t0 > 500000) { gr.thresh_reached = false; break; }
             }
             if (gr.thresh_reached) {
-                sleep_us(50);
+                // Post-threshold dwell = brief overshoot into reset; short so time
+                // below the SRAM-retention floor stays minimal. Refined by the
+                // retention sweep's short-dwell 2nd pass when it runs (else 50us).
+                sleep_us(sweep_optimal_dwell_us);
                 uint16_t val = adc_read();
                 if (val < gr.vmin_raw) gr.vmin_raw = val;
             }

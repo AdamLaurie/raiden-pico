@@ -554,6 +554,14 @@ wired to GP12, so the firmware keeps the bench safe.
 **`TARGET GLITCH SWEEP`** - Calibrate voltage glitch threshold
 - Ramps target power down via ADC monitoring to find brown-out reset voltage
 - Required before PAYLOAD or BYPASS commands
+- **Short-dwell second pass:** the main pass gates with no post-threshold hold, so
+  to trip a reset it must gate deep — a slow ramp that lingers below the SRAM
+  retention floor and wipes SRAM before the core resets (common on parts where the
+  reset trip sits at the retention floor, e.g. BOR off). When the main pass finds no
+  reset-with-retention window, a second pass automatically fixes the gate at the
+  retention floor and sweeps the **post-threshold dwell** short→long, taking the
+  shortest dwell that resets AND fully retains — the brief-overshoot operating point
+  the BYPASS launch actually uses. The found dwell is saved and fed to BYPASS.
 
 **`TARGET GLITCH TEST <voltage> [count]`** - Power glitch attack
 - Glitch target power to specified voltage threshold
