@@ -181,3 +181,57 @@ IMPLICATION / next directions (the read must happen in a context RDP1 permits):
 
 Bench parked: real dumper flashed, RDP1, STAGE2-PREDRAIN diag live in firmware (uncommitted).
 Bisection artifacts: stm32_payloads/f4/rdp_bypass_bisect_d2_oneflashread.S (+ fpbdbg lineage).
+
+
+================================================================================
+2026-12-04 — ★★ RESOLVED on the F407: the F411 wall is SILICON-SPECIFIC, not
+             F4-family-wide. Genuine RDP1 flash extraction, no glitch.
+================================================================================
+
+Direction #2 above is answered. Wired a second target — a JL-32 "F4VE" board,
+STM32F407VET6, DEV_ID 0x413 (STM32F405/F407/F415/F417 — the family Wouters
+reportedly dumped no-glitch). SWD/nRST off its 20-pin ARM JTAG header; wiring in
+README (Pin Configuration -> STM32 Attack / RDP Bypass -> "Target wiring — STM32F407
+F4VE board"). No firmware or payload change: 0x413 -> TARGET_STM32F4 (same map),
+payload is F4-generic (PA9 USART1, HSI 16 MHz, load 0x20000000 / SP 0x20005000).
+
+RESULT — genuine RDP1, same v0.26 dumper + PREDRAIN firmware that proved the F411 wall:
+
+  swd rdp  -> "RDP Level 1 on STM32F4", WITH lockout symptoms ("core not answering
+              memory access, attaching under reset; halted at reset vector"). At RDP0
+              the core answers memory access normally, so this is genuine RDP1. The
+              attack is a power-glitch POR (no option-byte write), so the part stays
+              RDP1 through the dump.
+  BYPASS   -> STAGE1 S1, STAGE2 RDP1, CPUID 0x410FC241, and:
+              DUMP: 512 flash bytes => FLASH-READ OK  (REAL content, not 0xFF)
+
+The dump is a real image (SP 0x20000758, reset 0x08000721, 3B070008 default-handler
+fill incl. the 97060008 anomaly at 0x080000D4, Thumb code from 0x08000188) and is
+BYTE-IDENTICAL to the RDP0 reference dump of the same chip. rdp-payload-check
+satisfied: F407 flash is non-blank real firmware, so there is no blank/0xFF ambiguity
+(cleaner than the F411 could ever give).
+
+DIRECT MECHANISM CONTRAST (same payload, same `ldr [0x08000000]`):
+  F411 @ RDP1:  PREDRAIN = FF 52 44 50 31 41 C2 0F 41            -> SILENCE (9 B)   ldr HARDFAULTS
+  F407 @ RDP1:  PREDRAIN = FF 52 44 50 31 41 C2 0F 41 58 07 00 20 21 07 00 (32 B)   ldr EXECUTES
+                           = ...CPUID 0x410FC241 then flash (58 07 00 20 = SP, 21 07 00 08 = reset)
+
+So the SRAM-executed flash read that hardfaults on the F411 EXECUTES on the F407.
+
+CONCLUSION: The no-glitch FPB SRAM-dump works at genuine RDP1 on the F405/F407/F415
+family — Wouters validated. RM0383's "flash blocked while booting from RAM" context
+is enforced more strictly on the F411 (0x431) than on the 0x413 family. The F411 is
+simply stricter silicon; there was never anything wrong with the FPB method or our
+implementation of it.
+
+Follow-ups:
+- Only 512 B dumped = the detector's diagnostic cap, NOT a flash limit. Full F407
+  extraction: extend the dumper read pointer past 0x08000200 to flash end
+  (0x08100000 on the VET6, 1 MB) + RX-overrun handling on the continuous 115200
+  stream (the long-standing open work, now worth doing).
+- Retention aside: F407 short-dip launch retains at Vmin ~1.59-1.60 V even though the
+  long-dwell retention sweep called 0/256 at 1.69 V — the lever is TIME-BELOW-FLOOR,
+  not depth. Added a short-dwell 2nd pass to TARGET GLITCH SWEEP to find the
+  brief-overshoot operating point automatically (v0.27).
+- Optional seal (not yet done): re-check swd rdp = L1 + BL READ NACK AFTER a dump to
+  rule out any silent downgrade.
