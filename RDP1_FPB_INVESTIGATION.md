@@ -137,3 +137,47 @@ stage1 launch method. All were red herrings; the SP-fetch flash read was the gat
   (3) bigger VCAP / chip cooling (lolwheel's freeze-the-chip note).
 - Bench left: RDP1 (downgrade currently not committing — option/OPTLOCK finicky, likely
   same power issue), blank flash, FIXED dumper (COMP0+COMP1) flashed, boot pins safe.
+
+## 2026-12-04 — ★ DUMPER RDP1 FAILURE: ROOT CAUSE PROVEN = SRAM-exec flash read blocked at RDP1
+
+The marker payload (fpbtest) runs stage 2 at RDP1 (10/10) but the flash DUMPER (fpbdump)
+fails 0/N — stage2 "did-NOT-run", 0 bytes. Bisected it to a single instruction.
+
+Controls (all at genuine RDP Level 1, gentle brownout launch Vmin~0.40V, `BYPASS 1 0 1290`):
+- step1  = marker/blink (856B)                         -> stage2 RAN  (10/10 + 2/2 re-confirm)
+- step2  = marker PADDED to 904B (inert trailing bytes)-> stage2 RAN  3/3   => SIZE is innocent
+- D1     = dumper MINUS the flash dump_loop (RDP1+CPUID)-> stage2 RAN  3/3
+- D2     = D1 + exactly ONE `ldr r3,[0x08000000]`       -> did-NOT-run 0/3   => the flash read is it
+
+stage1/preamble/stage2-entry are byte-identical between marker and dumper (same assembled
+`stage2_start`=0x20000248, same remap-slot contents 0x20000249/0x20005000), so the difference
+is purely the stage-2 BODY — and within it, a single SRAM-executed flash read.
+
+DIRECT MECHANISM PROOF (added STAGE2-PREDRAIN diag: counts the "stale" FIFO bytes the detector
+used to discard before its scan). D2 and the real dumper both show, every run:
+    STAGE2-PREDRAIN: 9 bytes: FF 52 44 50 31 41 C2 0F 41
+      = framing FF + "RDP1" + CPUID 0x410FC241 (correct Cortex-M4) ... then SILENCE.
+So stage 2 DOES run at RDP1: FPB redirect lands, header + CPUID sent, THEN the `ldr` from
+0x08000000 HARDFAULTS and the core goes silent. The detector drains those 9 bytes as stale,
+then its 1.5s scan sees nothing -> "did-NOT-run". (The 0-byte symptom was this drain, not a
+launch failure.)
+
+CONCLUSION: On this STM32F411 at RDP1, **flash reads from code executing in SRAM are blocked**
+(the read hardfaults). The FPB bypass puts stage 2 in SRAM perfectly, but a dumper that reads
+flash FROM SRAM cannot work at RDP1. At RDP0 the identical read succeeds (full CPUID + 0xFF
+dump), so it is RDP1-specific read protection — NOT the FPB, NOT payload size, NOT SRAM
+retention, NOT the launch. RM0383 RDP1: flash accesses are blocked "while booting from RAM";
+the FPB-remap-to-SRAM reset appears to put the core in exactly that blocked context even though
+BOOT0 selected flash.
+
+IMPLICATION / next directions (the read must happen in a context RDP1 permits):
+1. Execute the flash-reading instruction FROM FLASH, not SRAM (FPB can only remap a few
+   addresses — need a flash-resident read+exfil path, hard without writing the target).
+2. Confirm with Wouters which part he dumped (F405/F415?) and whether SRAM-exec flash reads are
+   permitted at RDP1 there — F411 may simply be stricter, making the no-glitch FPB dump not
+   translate to this part.
+3. If F411 is stricter: a timed VFI/crowbar glitch on the `ldr` itself (fault the RDP check at
+   the moment of the read) — back to a glitch, but now a precisely-targeted one.
+
+Bench parked: real dumper flashed, RDP1, STAGE2-PREDRAIN diag live in firmware (uncommitted).
+Bisection artifacts: stm32_payloads/f4/rdp_bypass_bisect_d2_oneflashread.S (+ fpbdbg lineage).

@@ -3203,7 +3203,15 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
     // A found marker OR continuous edges == target is transmitting == stage 2 RAN.
     {
         uart_hw_t *d = uart_get_hw(TARGET_UART_ID);
-        while (!(d->fr & (1u << 4))) (void)d->dr;         // drain stale RX
+        // DIAG: count + show the "stale" bytes stage 2 emitted before this scan.
+        // A stage 2 that faults (e.g. on an RDP1-blocked flash read) still sends its
+        // RDP1+CPUID header first; those land in the FIFO and show up here, proving
+        // stage 2 DID run and pinning the fault to what comes after the header.
+        { uint8_t pre[16]; uint32_t pn = 0;
+          while (!(d->fr & (1u << 4))) { uint8_t pc = (uint8_t)(d->dr & 0xFF); if (pn < 16) pre[pn] = pc; pn++; }
+          uart_cli_printf("STAGE2-PREDRAIN: %lu bytes:", (unsigned long)pn);
+          for (uint32_t j = 0; j < pn && j < 16; j++) uart_cli_printf(" %02X", pre[j]);
+          uart_cli_send("\r\n"); }
         static const char mk[4] = { 'R','D','P','1' };
         uint8_t st = 0; bool marker = false; uint32_t ubytes = 0;
         uint64_t te = time_us_64() + 1500000;
@@ -3215,13 +3223,39 @@ void target_power_bypass(uint32_t max_attempts, uint32_t dump_bytes, uint32_t gl
             }
         }
         if (marker) {
-            // Stage 2 ran. Restored 4/4-era detector: the V-SP marker payload
-            // (rdp_bypass_fpbtest.S) loops "RDP1" forever, so just report the
-            // verdict. (The dump-capture that read CPUID + a flash stream here was
-            // added for the fpbdump payload and would misread the RDP1 loop as a
-            // bogus dump — removed to match the 4/4 confirmed-launch firmware.)
+            // Stage 2 ran. DUMPER payload (rdp_bypass_fpbdump.S): capture the frame
+            // it streams — CPUID(4 LE) then flash bytes (LE) from 0x08000000. Read
+            // directly from the PL011 FIFO with a 400ms idle timeout; 512B diagnostic
+            // cap. (For the fpbtest marker payload, revert this branch to verdict-only
+            // — it would misread the forever-"RDP1" loop as a bogus CPUID/dump.)
             uart_cli_printf("STAGE2-DETECT: gp5_edges=0 uart_bytes=%lu marker=RDP1 => stage2 RAN\r\n",
                             (unsigned long)ubytes);
+            uint8_t cp[4]; int ci = 0; uint64_t tcp = time_us_64();
+            while (ci < 4 && time_us_64() - tcp < 1000000) {
+                if (!(d->fr & (1u << 4))) { cp[ci++] = (uint8_t)(d->dr & 0xFF); tcp = time_us_64(); }
+            }
+            if (ci == 4)
+                uart_cli_printf("  CPUID=0x%08lX\r\n",
+                                (unsigned long)(cp[0]|(cp[1]<<8)|(cp[2]<<16)|((uint32_t)cp[3]<<24)));
+            uint32_t addr = 0x08000000, n = 0; uint8_t lb[16]; uint32_t lp = 0;
+            uint64_t tb = time_us_64();
+            while (n < 512 && time_us_64() - tb < 400000) {
+                if (!(d->fr & (1u << 4))) {
+                    lb[lp++] = (uint8_t)(d->dr & 0xFF); n++; tb = time_us_64();
+                    if (lp == 16) {
+                        uart_cli_printf("  0x%08lX:", (unsigned long)addr);
+                        for (uint32_t j = 0; j < 16; j++) uart_cli_printf(" %02X", lb[j]);
+                        uart_cli_send("\r\n"); addr += 16; lp = 0;
+                    }
+                }
+            }
+            if (lp) {
+                uart_cli_printf("  0x%08lX:", (unsigned long)addr);
+                for (uint32_t j = 0; j < lp; j++) uart_cli_printf(" %02X", lb[j]);
+                uart_cli_send("\r\n");
+            }
+            uart_cli_printf("  DUMP: %lu flash bytes => FLASH-READ %s\r\n",
+                            (unsigned long)n, n ? "OK" : "FAILED");
             target_uart_init(4, 5, 115200);
             goto bypass_cleanup;
         }
