@@ -252,8 +252,6 @@ void glitch_init(void) {
     // Total: pulse_gen(12) + irq_trigger(1) = 13 instructions
     // Trigger programs (GPIO/UART) loaded dynamically in glitch_arm() based on trigger type
 
-    printf("PIO0 init: pulse_gen@%u, irq_trigger@%u\n", offset_pulse_gen, offset_irq_trigger);
-
     // Load clock generator programs into PIO1 (separate instruction memory)
     offset_clock_gen_delay = pio_add_program(clock_pio, &clock_generator_delay_program);
     offset_clock_gen = pio_add_program(clock_pio, &clock_generator_program);

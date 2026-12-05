@@ -1053,8 +1053,8 @@ The calibration saves **one step up from the lowest still-retaining row** — th
 3. **BOOT0=HIGH, POR glitch**: Power is cut below BOR threshold then restored. The glitch causes a power-on reset while BOOT0 is held high, forcing SRAM boot. The NOP sled catches all possible SRAM entry points
 4. **Stage 1**: Code configures FPB to redirect the reset vector fetch (address 0x04) to a remap table in SRAM containing stage 2's address, then signals ready via LED
 5. **BOOT0=LOW, nRST pulse**: Pico sets BOOT0 low and pulses nRST. CPU resets into flash boot mode — RDP sees flash boot and allows flash reads. But FPB (preserved across reset) redirects the reset vector fetch to stage 2 in SRAM
-6. **Stage 2**: Sends `RDP1` header + CPUID + continuous flash contents over USART1 at 115200 baud
-7. **Capture**: Pico receives the requested number of bytes, then power cycles the target to stop the dump
+6. **Stage 2**: Sends `RDP1` header + CPUID once, then streams the flash **one 16-byte chunk per host ACK** over USART1 at 115200 baud — the payload blocks on the host→target wire (GP4 → PA10) between chunks, so the host never overruns the Pico UART FIFO (this is what fixed the dropped tail past ~256 B that the old free-running stream suffered)
+7. **Capture**: Pico ACKs until it has the requested number of bytes, then power cycles the target to stop the dump
 
 #### Commands
 
@@ -1075,7 +1075,7 @@ TARGET GLITCH BYPASS 50 256
 #### Example output
 
 ```
-RDP1 bypass: 804 byte payload -> 0x20000000, dumping 131072 bytes
+RDP1 bypass: STM32F1, 872 byte payload -> 0x20000000, dumping 131072 bytes
 Sweep calibrated threshold: 0.81V
 
 [1] Uploading bypass payload to SRAM...
@@ -1086,17 +1086,17 @@ Sweep calibrated threshold: 0.81V
   [1] Vmin=0.64V glitch=78us nRST=LOW
     POR triggered — stage 1 configuring FPB...
 [4] Initializing UART RX (GP5, 115200, 8N1)...
-[5] Setting BOOT0=LOW (flash boot), pulsing nRST...
+[5] BOOT0=0 + warm nRST pulse to launch stage2 (FPB preserved -> redirect)...
 [6] Receiving flash dump via UART...
     Header: RDP1
     CPUID: 0x411FC231 (Cortex-M3 r1p1)
 
 === RDP1 BYPASS — FLASH DUMP ===
-Dumping 131072 bytes from 0x08000000:
+Dumping 131072 bytes from 0x08000000 (ACK-paced)...
 0x08000000: 00 50 00 20 09 04 00 08 ...
 ...
 Dump complete: 131072 bytes received
-[7] Power cycling target...
+OK: Target UART1 initialized on GP4 (TX), GP5 (RX) at 115200 baud
 ```
 
 ### 5. Finding a Glitch Window by Halting (halt-as-probe recon)
