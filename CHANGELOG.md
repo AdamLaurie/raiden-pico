@@ -1,28 +1,29 @@
-## [0.26] — 2026-12-05 — STM32 FPB RDP1 flash dump (flow-controlled, F4 + F103)
+## [0.26] — 2026-12-05 — RDP1 flash dump: flow control + stage-1 verification
 
-### Added
-- **Two-stage FPB reset-vector-remap RDP1 flash dumper** for STM32F4 and
-  STM32F103, driven by `TARGET GLITCH BYPASS [attempts] [bytes] [voltage_mv]`.
-  A brown-out POR glitch forces SRAM boot; stage 1 configures the FPB to remap
-  the reset vector into SRAM; a warm nRST then re-enters flash boot (so RDP
-  permits flash reads) while the FPB redirects execution to the SRAM dumper
-  (stage 2). `voltage_mv` reuses a known glitch depth and skips the sweep.
-- **Flow-controlled (ACK-paced) dump:** stage 2 sends `RDP1` + CPUID once, then
-  streams the flash one 16-byte chunk per host ACK — the payload blocks between
-  chunks so the host never overruns the Pico UART FIFO. Fixes the dropped tail
-  past ~256 B that the old free-running stream lost. Needs the host→target UART
-  wire (Pico GP4 → target USART1 RX / F1 PA10) for the ACK. Validated end to end:
-  F407 full 512 KB dumped 5× byte-identical; F103 RDP0 pattern proof + RDP1 dump
-  + full 128 KB, zero corruption.
-- **RDP1 post-SWD sync hint:** after a failed STM32 bootloader auto-sync, the CLI
-  now notes that touching the debug port (SWD) at RDP1 latches the ROM bootloader
-  out until a power-cycle (POR) — chip behaviour, not a wiring fault.
-- `scripts/gen_f1_payload_hex.sh` — assemble/regenerate the F103 SRAM payload
-  (cortex-m3, links at 0x20000000), mirroring `gen_f4_payload_hex.sh`.
+Improvements to the existing `TARGET GLITCH BYPASS` two-stage FPB flash dumper
+(STM32F4 + STM32F103); the dumper itself shipped earlier.
 
 ### Changed
+- **The full dump is now flow-controlled (ACK-paced)** — the headline change.
+  Stage 2 sends `RDP1` + CPUID once, then streams the flash one 16-byte chunk per
+  host ACK and blocks on the host→target UART wire (Pico GP4 → target USART1 RX /
+  F1 PA10) between chunks, so the host never overruns the Pico UART FIFO. This
+  fixes the dropped tail past ~256 B that the old free-running stream lost — a full
+  dump now comes out clean. Both the F4 and F103 payloads. Validated: F407 512 KB
+  dumped 5× byte-identical; F103 full 128 KB with zero corruption.
+- **Stage-1 verification** — the bypass now reports whether stage 1 actually ran
+  (`STAGE1-DETECT … stage1 RAN/did-NOT-run`, from the UART/LED marker), so a failed
+  dump can be told apart from a stage 1 that never executed. Part of confirming the
+  payload reaches stage 2 at genuine RDP1.
 - `TARGET GLITCH SWEEP` brown-out calibration now selects one step up from the
   lowest still-retaining row, for retention margin.
+
+### Added
+- **RDP1 post-SWD sync hint** — after a failed STM32 bootloader auto-sync, the CLI
+  notes that touching the debug port (SWD) at RDP1 latches the ROM bootloader out
+  until a power-cycle (POR). Chip behaviour, not a wiring fault.
+- `scripts/gen_f1_payload_hex.sh` — assemble/regenerate the F103 SRAM payload
+  (cortex-m3, links at 0x20000000), mirroring `gen_f4_payload_hex.sh`.
 
 ### Removed
 - Stray `PIO0 init: …` line printed to the CLI at every startup (debug noise).
