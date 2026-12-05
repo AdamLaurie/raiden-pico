@@ -37,6 +37,15 @@ Makefile
 tmp/
 *.jlink
 
+# RDP1 FPB investigation scratch payloads — kept locally, never shipped to main
+# (one-off experiments; none are #included/compiled into the firmware)
+stm32_payloads/f4/rdp_bypass_bisect_d2_oneflashread.S
+stm32_payloads/f4/rdp_bypass_blink.S
+stm32_payloads/f4/rdp_bypass_fpbdbg.S
+stm32_payloads/f4/rdp_bypass_fpbks.S
+stm32_payloads/f4/rdp_bypass_fpbtest.S
+stm32_payloads/f4/*.bak
+
 # IDE files
 .vscode/
 .idea/

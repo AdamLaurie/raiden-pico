@@ -554,6 +554,14 @@ wired to GP12, so the firmware keeps the bench safe.
 **`TARGET GLITCH SWEEP`** - Calibrate voltage glitch threshold
 - Ramps target power down via ADC monitoring to find brown-out reset voltage
 - Required before PAYLOAD or BYPASS commands
+- **Short-dwell second pass:** the main pass gates with no post-threshold hold, so
+  to trip a reset it must gate deep — a slow ramp that lingers below the SRAM
+  retention floor and wipes SRAM before the core resets (common on parts where the
+  reset trip sits at the retention floor, e.g. BOR off). When the main pass finds no
+  reset-with-retention window, a second pass automatically fixes the gate at the
+  retention floor and sweeps the **post-threshold dwell** short→long, taking the
+  shortest dwell that resets AND fully retains — the brief-overshoot operating point
+  the BYPASS launch actually uses. The found dwell is saved and fed to BYPASS.
 
 **`TARGET GLITCH TEST <voltage> [count]`** - Power glitch attack
 - Glitch target power to specified voltage threshold
@@ -564,7 +572,13 @@ wired to GP12, so the firmware keeps the bench safe.
 
 **`TARGET GLITCH BYPASS [attempts] [count] [voltage_mv]`** - RDP1 flash dump via FPB redirect [STM32F1/F4]
 - Two-stage attack: POR glitch → FPB redirect → UART flash dump at 115200 baud
-- Default: 20 attempts, full flash size
+- Default: 20 attempts, `count` = bytes to dump (0 = full flash size)
+- **Flow-controlled full dump:** stage 2 sends `RDP1` + CPUID once, then streams
+  the flash one 16-byte chunk per host ACK — the payload blocks between chunks, so
+  the host never overruns the FIFO and the complete dump comes out clean (no dropped
+  tail past ~256 B as the old free-running stream had). The on-screen hex+ASCII is
+  host-paced; a full 512 KB dump takes ~1–2 min. Needs the host→target UART wire
+  (Pico GP4 → target USART1 RX / PA10) for the ACK.
 - `voltage_mv` (0–3300): use this glitch depth directly and **skip the sweep** —
   establish it once with `TARGET GLITCH SWEEP` (its optimal threshold), then
   re-apply it every run without re-sweeping. Omit (or 0) to auto-sweep as before.
@@ -1015,7 +1029,7 @@ BOR threshold: ~0.76V
 Calibration saved: optimal threshold=0.81V
 ```
 
-The saved threshold (0.81V — the lowest still-retaining row) is what gets passed automatically to `TARGET GLITCH BYPASS`/`PAYLOAD` for the attack glitch.
+The calibration saves **one step up from the lowest still-retaining row** — the brief-overshoot operating point that cold-boots cleanly instead of lingering below the retention floor and wiping SRAM — and passes it automatically to `TARGET GLITCH BYPASS`/`PAYLOAD` for the attack glitch. (The capture above predates the one-step-up change, so it shows the lowest row, 0.81V, selected directly.)
 
 #### Wiring
 
@@ -1039,8 +1053,8 @@ The saved threshold (0.81V — the lowest still-retaining row) is what gets pass
 3. **BOOT0=HIGH, POR glitch**: Power is cut below BOR threshold then restored. The glitch causes a power-on reset while BOOT0 is held high, forcing SRAM boot. The NOP sled catches all possible SRAM entry points
 4. **Stage 1**: Code configures FPB to redirect the reset vector fetch (address 0x04) to a remap table in SRAM containing stage 2's address, then signals ready via LED
 5. **BOOT0=LOW, nRST pulse**: Pico sets BOOT0 low and pulses nRST. CPU resets into flash boot mode — RDP sees flash boot and allows flash reads. But FPB (preserved across reset) redirects the reset vector fetch to stage 2 in SRAM
-6. **Stage 2**: Sends `RDP1` header + CPUID + continuous flash contents over USART1 at 115200 baud
-7. **Capture**: Pico receives the requested number of bytes, then power cycles the target to stop the dump
+6. **Stage 2**: Sends `RDP1` header + CPUID once, then streams the flash **one 16-byte chunk per host ACK** over USART1 at 115200 baud — the payload blocks on the host→target wire (GP4 → PA10) between chunks, so the host never overruns the Pico UART FIFO (this is what fixed the dropped tail past ~256 B that the old free-running stream suffered)
+7. **Capture**: Pico ACKs until it has the requested number of bytes, then power cycles the target to stop the dump
 
 #### Commands
 
@@ -1061,7 +1075,7 @@ TARGET GLITCH BYPASS 50 256
 #### Example output
 
 ```
-RDP1 bypass: 804 byte payload -> 0x20000000, dumping 131072 bytes
+RDP1 bypass: STM32F1, 872 byte payload -> 0x20000000, dumping 131072 bytes
 Sweep calibrated threshold: 0.81V
 
 [1] Uploading bypass payload to SRAM...
@@ -1072,17 +1086,17 @@ Sweep calibrated threshold: 0.81V
   [1] Vmin=0.64V glitch=78us nRST=LOW
     POR triggered — stage 1 configuring FPB...
 [4] Initializing UART RX (GP5, 115200, 8N1)...
-[5] Setting BOOT0=LOW (flash boot), pulsing nRST...
+[5] BOOT0=0 + warm nRST pulse to launch stage2 (FPB preserved -> redirect)...
 [6] Receiving flash dump via UART...
     Header: RDP1
     CPUID: 0x411FC231 (Cortex-M3 r1p1)
 
 === RDP1 BYPASS — FLASH DUMP ===
-Dumping 131072 bytes from 0x08000000:
+Dumping 131072 bytes from 0x08000000 (ACK-paced)...
 0x08000000: 00 50 00 20 09 04 00 08 ...
 ...
 Dump complete: 131072 bytes received
-[7] Power cycling target...
+OK: Target UART1 initialized on GP4 (TX), GP5 (RX) at 115200 baud
 ```
 
 ### 5. Finding a Glitch Window by Halting (halt-as-probe recon)
@@ -1353,6 +1367,55 @@ One peripheral has one baud/format/FIFO, so ownership is arbitrated (`src/uart_m
 - **GPIO 22** - Glitch fired / trace trigger signal (PIO output)
 - **GPIO 26** - ADC power monitor (voltage sense for glitch detection)
 - **GPIO 27** - ADC shunt current monitor (trace capture via ADC1)
+
+#### Target wiring — STM32F407 "F4VE" board (JL-32), 20-pin ARM JTAG
+
+Bench wiring for the SRAM-boot FPB RDP1 bypass against an STM32F407VET6 F4VE board.
+SWDIO/SWCLK/**nRST**/GND all come off the board's **20-pin ARM JTAG header** (pin 1 is
+marked); USART1, BOOT0/1 and power come off the GPIO headers. The payload is F4-generic
+(USART1 **PA9** TX, HSI 16 MHz, load `0x20000000`, SP `0x20005000`) — identical to the
+F411 Black Pill flow, only the target pin access differs.
+
+```
+  Raiden Pico (RP2350)                 STM32F407VET6  "F4VE"
+  ────────────────────                 ─────────────────────
+  GP18  SWDIO  ──────────────────────▶ JTAG pin 7   (TMS/SWDIO = PA13)
+  GP17  SWCLK  ──────────────────────▶ JTAG pin 9   (TCK/SWCLK = PA14)
+  GP15  nRST   ──────────────────────▶ JTAG pin 15  (nSRST)        ← warm-reset launch
+  GND          ══════════════════════  JTAG pin 20  (any even pin = GND)
+
+  GP5   UART RX ◀───────────────────── PA9   (USART1_TX)   GPIO header  ← stage-2 exfil
+  GP4   UART TX ─────────────────────▶ PA10  (USART1_RX)   GPIO header  ← bootloader cmds
+  GP13  BOOT0  ──────────────────────▶ BOOT0  (pull the B0 jumper, drive the MCU side)
+  GP14  BOOT1  ──────────────────────▶ PB2    (BOOT1)      GPIO header
+  GP10 ┐
+  GP11 ┤ 3V3  ──────────────────────▶ 3V3 rail  (ganged supply/brownout — USB DISCONNECTED)
+  GP12 ┘       (POWER_MASK, INTERNAL mode: 3×12 mA, tied together at the target rail)
+  GP26  sense  ──────────────────────▶ 3V3 rail  (ADC dip sense)
+```
+
+Standard 20-pin ARM JTAG pinout (odd row): `1` VTref(3V3) · `3` nTRST · `5` TDI ·
+`7` SWDIO · `9` SWCLK · `11` RTCK · `13` SWO · `15` **nSRST** · `17` NC · `19` VCC.
+All even pins (`4`–`20`) are GND; `2` is VCC.
+
+Board-specific notes (differ from the F411 Black Pill):
+
+- **Power is the ganged GP10/11/12 group** (INTERNAL mode, `POWER_MASK`, 3×12 mA) — tie all
+  three together into the 3V3 net; GP10 alone can't source/sink the rail and the PIO dip
+  expects the full group. Inject with **USB disconnected**: the onboard AMS1117 regulator (and
+  USB-5V) will hold the rail up and defeat the brownout POR. Do **not** power through JTAG
+  pin 1 (VTref) — keep the brownout on the real 3V3 net.
+- **VDDA + two VCAP caps add rail capacitance**, so the sweep threshold/off-time will not
+  match the F411's 1.29 V / ~98 µs — let the sweep auto-calibrate (allow a wider range).
+- **Keep both VCAP caps** (2.2 µF each, LQFP100 F407) — BYPASS needs large VCAP for SRAM
+  retention through the launch POR.
+- **No PC13 LED** on this board (LEDs are elsewhere), so there is no blink tell — the liveness
+  signal is the in-band `STAGE1/STAGE2-DETECT` UART markers on PA9, which is all the attack needs.
+- **No onboard ST-LINK** — nothing to isolate; the Pico is the only debugger.
+
+Verify `GP15→nRST` is live before touching RDP: `TARGET REBOOT` / `TARGET SYNC` must *actually
+sync* the bootloader, not merely print "reset executed" (the firmware prints that even when nRST
+is unwired — a known trap).
 
 ### EXTERNAL Power / Crowbar Mode
 

@@ -127,6 +127,13 @@ void target_power_resettest(void);
 // bleeding onto the GRBL controller.
 void target_uart_ensure_active(void);
 
+// Bring UART1 up for AN3155 bootloader traffic that the CLI drives byte-by-byte
+// (TARGET SEND), i.e. the path that does not go through TARGET SYNC: claims
+// UART1, takes RX away from the trigger IRQ for the blocking bridge, and (when
+// `settle`) inserts the idle-high gap + FIFO flush the autobauding STM32 ROM needs
+// before the first sync byte.
+void target_uart_prepare_bootloader(bool settle);
+
 // STM32 USART bootloader commands (AN3155)
 void stm32_bl_get(void);
 void stm32_bl_get_version(void);

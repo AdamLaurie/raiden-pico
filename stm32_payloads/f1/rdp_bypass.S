@@ -9,9 +9,12 @@
  * Stage 2 (flash boot after nRST, FPB active):
  *   - CPU fetches reset vector from 0x04, FPB returns stage2 addr
  *   - RDP sees flash boot mode → allows flash reads
- *   - Sends flash dump over USART1 (PA9 TX, 38400 baud, 8MHz HSI)
- *   - Protocol: "RDP1" + CPUID (4 bytes) + continuous flash bytes
- *   - Pico stops reading when it has enough and resets the target
+ *   - Sends flash dump over USART1 (PA9 TX + PA10 RX, 115200 baud, 8MHz HSI)
+ *   - Protocol (flow-controlled): "RDP1" + CPUID (4 bytes) sent once, then each
+ *     host ACK byte releases ONE 16-byte chunk (4 LE words) from an incrementing
+ *     flash address. We block on RX between chunks, so the Pico never overruns
+ *     and a one-shot header can't be raced past.
+ *   - Pico stops ACKing when it has enough and resets the target
  *   - Double-blink LED when complete
  *
  * NOP sled covers all F103 SRAM boot entry points (0x108, 0x1CC, 0x1E0)
@@ -112,11 +115,13 @@ stage2_start:
     movs r0, #32
     str r0, [r4]
 
-    /* Configure PA9 as AF push-pull, 2MHz: CRH bits[7:4] = 0xA */
+    /* PA9 AF push-pull 2MHz (TX) + PA10 floating input (RX): GPIOA_CRH */
     ldr r0, =0x40010804   /* GPIOA_CRH */
     ldr r1, [r0]
     bic r1, r1, #0xF0     /* Clear CNF9+MODE9 */
-    orr r1, r1, #0xA0     /* AF push-pull, 2MHz */
+    orr r1, r1, #0xA0     /* PA9 = AF push-pull, 2MHz (TX) */
+    bic r1, r1, #0xF00    /* Clear CNF10+MODE10 */
+    orr r1, r1, #0x400    /* PA10 = floating input (RX) */
     str r1, [r0]
 
     /* Configure USART1: 115200 baud at 8MHz HSI */
@@ -125,7 +130,7 @@ stage2_start:
     movs r1, #0x45
     str r1, [r0]
     ldr r0, =0x4001380C   /* USART1_CR1 */
-    movw r1, #0x2008       /* UE (bit 13) + TE (bit 3) */
+    movw r1, #0x200C       /* UE (bit 13) + TE (bit 3) + RE (bit 2) — RX for host ACK */
     str r1, [r0]
 
     /* Small delay for USART to stabilize */
@@ -159,23 +164,41 @@ stage2_start:
     lsrs r0, r3, #24
     bl uart_send_byte
 
-    /* Dump flash continuously — Pico resets target when done */
+    /* Flow-controlled dump: each host ACK byte releases one 16-byte chunk
+       (4 LE words) from an incrementing flash address. Block on RX between
+       chunks so the Pico never overruns and a one-shot can't be raced past. */
     ldr r5, =0x08000000   /* Flash base */
-dump_loop:
-    ldr r3, [r5]           /* Read flash word */
+dump_chunk:
+    bl uart_recv_byte      /* wait for host ACK (0x06) */
+    ldr r3, [r5]
+    bl send_word
+    adds r5, #4
+    ldr r3, [r5]
+    bl send_word
+    adds r5, #4
+    ldr r3, [r5]
+    bl send_word
+    adds r5, #4
+    ldr r3, [r5]
+    bl send_word
+    adds r5, #4
+    b dump_chunk
 
-    /* Send 4 bytes little-endian */
+/* send r3 as 4 bytes LE; clobbers r0-r2 (r3 restored for caller) */
+send_word:
+    push {r3, lr}
     mov r0, r3
     bl uart_send_byte
+    ldr r3, [sp]
     lsrs r0, r3, #8
     bl uart_send_byte
+    ldr r3, [sp]
     lsrs r0, r3, #16
     bl uart_send_byte
+    ldr r3, [sp]
     lsrs r0, r3, #24
     bl uart_send_byte
-
-    adds r5, #4
-    b dump_loop
+    pop {r3, pc}
 
 /* ========== UART helper ========== */
 /* Send byte in r0[7:0] via USART1. Preserves r3-r7, clobbers r0-r2. */
@@ -185,6 +208,16 @@ uart_send_byte:
     tst r1, #0x80          /* TXE = bit 7 */
     beq 1b
     str r0, [r4, #4]      /* Write USART1_DR */
+    bx lr
+
+/* Wait for RXNE (SR bit 5), return byte in r0; blocks until host sends.
+   Clobbers r1. This is the flow-control gate — one ACK per 16-byte chunk. */
+uart_recv_byte:
+8:  ldr r1, [r4]          /* Read USART1_SR */
+    tst r1, #0x20          /* RXNE = bit 5 */
+    beq 8b
+    ldr r0, [r4, #4]      /* Read USART1_DR */
+    and r0, r0, #0xFF
     bx lr
 
 .pool

@@ -1,3 +1,38 @@
+## [0.26] — 2026-12-05 — RDP1 flash dump: flow control + stage-1 verification
+
+Improvements to the existing `TARGET GLITCH BYPASS` two-stage FPB flash dumper
+(STM32F4 + STM32F103); the dumper itself shipped earlier.
+
+### Changed
+- **The full dump is now flow-controlled (ACK-paced)** — the headline change.
+  Stage 2 sends `RDP1` + CPUID once, then streams the flash one 16-byte chunk per
+  host ACK and blocks on the host→target UART wire (Pico GP4 → target USART1 RX /
+  F1 PA10) between chunks, so the host never overruns the Pico UART FIFO. This
+  fixes the dropped tail past ~256 B that the old free-running stream lost — a full
+  dump now comes out clean. Both the F4 and F103 payloads. Validated: F407 512 KB
+  dumped 5× byte-identical; F103 full 128 KB with zero corruption.
+- **Stage-1 verification** — the bypass now reports whether stage 1 actually ran
+  (`STAGE1-DETECT … stage1 RAN/did-NOT-run`, from the UART/LED marker), so a failed
+  dump can be told apart from a stage 1 that never executed. Part of confirming the
+  payload reaches stage 2 at genuine RDP1.
+- `TARGET GLITCH SWEEP` brown-out calibration now selects one step up from the
+  lowest still-retaining row, for retention margin.
+
+### Added
+- **RDP1 post-SWD sync hint** — after a failed STM32 bootloader auto-sync, the CLI
+  notes that touching the debug port (SWD) at RDP1 latches the ROM bootloader out
+  until a power-cycle (POR). Chip behaviour, not a wiring fault.
+- `scripts/gen_f1_payload_hex.sh` — assemble/regenerate the F103 SRAM payload
+  (cortex-m3, links at 0x20000000), mirroring `gen_f4_payload_hex.sh`.
+
+### Removed
+- Stray `PIO0 init: …` line printed to the CLI at every startup (debug noise).
+
+### Notes
+- **Silicon finding:** STM32F407 and STM32F103 **permit** SRAM-executed flash
+  reads at RDP1 (the dump succeeds); STM32F411 **blocks** them — the wall is
+  silicon-specific, not a firmware limitation. See `RDP1_FPB_INVESTIGATION.md`.
+
 ## [0.25] — 2026-11-08 — Crowbar gate moved to GP12; PSU + crowbar combo mode
 
 ### Added
