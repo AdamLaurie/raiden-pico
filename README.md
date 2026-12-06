@@ -148,6 +148,39 @@ All commands support non-ambiguous shortcuts (e.g., `STAT` for `STATUS`, `GL` fo
 - When enabled, displays all data received from target UART in real-time
 - Useful for monitoring target behavior during glitching
 
+#### Board Identity
+
+Each board already enumerates with a **unique USB serial number** (the RP2350
+chip unique ID), so `/dev/serial/by-id/` is stable per board. On top of that you
+can give a board a **human alias** that appears in its USB product name — handy
+when several bench targets are plugged in at once and you want to pick one by
+name rather than by hex serial.
+
+**`SET NAME <alias>`** - Persist a per-board USB alias
+- Stored in the top flash sector; survives reboot/power-cycle. A BOOTSEL UF2
+  flash erases the whole device, but **`make flash` preserves the alias** — it
+  reads the name before rebooting and re-applies it afterward (reconnecting to
+  the same board by chip serial). Only a hand-copied UF2 / BOOTSEL-button flash
+  needs a manual `SET NAME` afterward.
+- Allowed characters: `A-Z a-z 0-9 . _ -`, max 31 chars. Anything else is an ERROR.
+- `SET NAME -` (a lone dash) clears the alias.
+- **Takes effect on the next reboot/replug** — USB descriptors are read once at
+  enumeration and cached by the host. The reply says so.
+- The board advertises USB manufacturer `Raiden Pico` and product `<alias>`, so
+  after reboot the stable by-id port carries both:
+  `/dev/serial/by-id/usb-Raiden_Pico_<alias>_<serial>-if00`, and `lsusb` shows
+  the `Raiden Pico` manufacturer on every board (aliased or not — unaliased, the
+  product is also `Raiden Pico`).
+- **For a bare `/dev/<alias>` symlink** (e.g. `/dev/bench-f4`), install the host
+  udev rule — see [udev/README.md](udev/README.md). It's a single static rule
+  (the alias *is* the product string), so each board appears at `/dev/<its-alias>`
+  and you open a target by name, no serial lookup.
+- Blocked while `ARMED` (flash erase must not race the glitch engine) — disarm first.
+
+**`GET NAME`** - Show the current alias and USB product name (unset → `Raiden Pico`).
+
+`STATUS` also prints `USB Alias`, `USB Product` and `USB Serial`.
+
 #### Glitch Configuration
 
 **`SET [PAUSE|WIDTH|GAP|COUNT] [<cycles>]`** - Set/show glitch parameters

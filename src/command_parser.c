@@ -8,7 +8,9 @@
 #include "grbl.h"
 #include "swd.h"
 #include "jtag.h"
+#include "board_config.h"
 #include "pico/stdlib.h"
+#include "pico/unique_id.h"
 #include "hardware/watchdog.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
@@ -29,6 +31,7 @@
 // Command parsing buffer
 static char parse_buffer[MAX_CMD_LENGTH];
 static char *part_buffers[MAX_CMD_PARTS];
+static char *raw_part_buffers[MAX_CMD_PARTS];   // original-case copies
 
 // API mode state
 static bool api_mode = false;
@@ -70,10 +73,18 @@ static void send_multiline_response(const char* response) {
     }
 }
 
+// Single source of truth for the firmware version string (printed by the VERSION
+// command and by the boot banner in main.c). The version-bump discipline updates
+// the literal here.
+const char *command_parser_version(void) {
+    return "Raiden Pico Glitcher v0.27";
+}
+
 void command_parser_init(void) {
     // Allocate buffers for command parts (600 bytes to allow 256-byte hex payloads)
     for (int i = 0; i < MAX_CMD_PARTS; i++) {
         part_buffers[i] = malloc(600);
+        raw_part_buffers[i] = malloc(600);
     }
 }
 
@@ -92,6 +103,12 @@ bool command_parser_parse(const char *cmd, cmd_parts_t *parts) {
     // Tokenize by spaces
     char *token = strtok(parse_buffer, " \t");
     while (token != NULL && parts->count < MAX_CMD_PARTS) {
+        // Keep an original-case copy first (for case-sensitive arguments like
+        // the SET NAME alias), then uppercase the dispatch token.
+        strncpy(raw_part_buffers[parts->count], token, 599);
+        raw_part_buffers[parts->count][599] = '\0';
+        parts->raw_parts[parts->count] = raw_part_buffers[parts->count];
+
         // Convert to uppercase
         for (char *p = token; *p; p++) {
             *p = toupper(*p);
@@ -542,13 +559,13 @@ void command_parser_execute(cmd_parts_t *parts) {
             goto api_response;
         }
     } else if (strcmp(parts->parts[0], "SET") == 0 && parts->count >= 2) {
-        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN", "BREAKPOINT", "BP"};
-        if (!match_and_replace(&parts->parts[1], variables, 7, "variable name")) {
+        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN", "BREAKPOINT", "BP", "NAME"};
+        if (!match_and_replace(&parts->parts[1], variables, 8, "variable name")) {
             goto api_response;
         }
     } else if (strcmp(parts->parts[0], "GET") == 0 && parts->count == 2) {
-        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN"};
-        if (!match_and_replace(&parts->parts[1], variables, 5, "variable name")) {
+        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN", "NAME"};
+        if (!match_and_replace(&parts->parts[1], variables, 6, "variable name")) {
             goto api_response;
         }
     }
@@ -588,6 +605,12 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("  STAT → STATUS       GL → GLITCH         P → PINS\r\n");
         uart_cli_send("  TARG B → TARGET BOOTLOADER\r\n");
         uart_cli_send("  SET P 1000 → SET PAUSE 1000             TRIG G R → TRIGGER GPIO RISING\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== Board Identity ==\r\n");
+        uart_cli_send("SET NAME <alias>          - Persist a per-board USB alias ('-' clears)\r\n");
+        uart_cli_send("                            Appears in iProduct + /dev/serial/by-id name;\r\n");
+        uart_cli_send("                            reboot to apply. Serial = chip unique ID.\r\n");
+        uart_cli_send("GET NAME                  - Show the current alias / USB product name\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== Glitch Configuration ==\r\n");
         uart_cli_send("GET [PAUSE|WIDTH|GAP|COUNT|VMIN] - Get current glitch parameter(s)\r\n");
@@ -780,7 +803,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("\r\n");
 
     } else if (strcmp(parts->parts[0], "VERSION") == 0) {
-        uart_cli_send("Raiden Pico Glitcher v0.26\r\n");
+        uart_cli_printf("%s\r\n", command_parser_version());
     } else if (strcmp(parts->parts[0], "STATUS") == 0) {
         glitch_config_t *cfg = glitch_get_config();
         system_flags_t *flags = glitch_get_flags();
@@ -827,6 +850,14 @@ void command_parser_execute(cmd_parts_t *parts) {
         }
         uart_cli_printf("Chip ID:      0x%08x\r\n", chip_id);
         uart_cli_printf("Revision:     0x%08x\r\n", revision);
+        {
+            char usb_serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
+            pico_get_unique_board_id_string(usb_serial, sizeof(usb_serial));
+            const char *a = board_config_alias();
+            uart_cli_printf("USB Alias:    %s\r\n", a[0] ? a : "(unset)");
+            uart_cli_printf("USB Mfr/Prod: Raiden Pico / %s\r\n", a[0] ? a : "unnamed");
+            uart_cli_printf("USB Serial:   %s\r\n", usb_serial);
+        }
         uart_cli_printf("API Mode:     %s\r\n", api_mode ? "ON" : "OFF");
         uart_cli_send("\r\n");
 
@@ -1022,10 +1053,44 @@ void command_parser_execute(cmd_parts_t *parts) {
                 uart_cli_send("       SET BREAKPOINT LIST\r\n");
                 uart_cli_send("       SET BREAKPOINT CLEAR [slot|ALL]\r\n");
             }
+        } else if (strcmp(parts->parts[1], "NAME") == 0) {
+            // SET NAME <alias> — persist the per-board USB alias (iProduct).
+            // SET NAME - (a lone dash) clears it. Takes effect on next
+            // reboot/replug: USB descriptors are read once at enumeration and
+            // cached by the host.
+            if (parts->count != 3) {
+                api_error_printf("ERROR: Usage: SET NAME <alias>  (A-Z a-z 0-9 . _ - ; max %d chars; '-' clears)\r\n",
+                                 BOARD_ALIAS_MAXLEN);
+                goto api_response;
+            }
+            // Alias is case-sensitive — use the original-case token, not the
+            // uppercased dispatch copy.
+            const char *want = parts->raw_parts[2];
+            bool clearing = (strcmp(want, "-") == 0);
+            if (clearing) want = "";
+            if (!board_config_set_alias(want)) {
+                api_error_printf("ERROR: Invalid alias '%s' (allowed: A-Z a-z 0-9 . _ - ; max %d chars)\r\n",
+                                 parts->raw_parts[2], BOARD_ALIAS_MAXLEN);
+                goto api_response;
+            }
+            system_flags_t *nf = glitch_get_flags();
+            if (!board_config_save(nf->armed)) {
+                api_error("ERROR: Could not save alias (DISARM first — flash write is blocked while ARMED)\r\n");
+                goto api_response;
+            }
+            const char *now = board_config_alias();
+            if (now[0]) {
+                uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: Raiden Pico / %s)\r\n", now, now);
+                uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_<serial>-if00\r\n", now);
+                uart_cli_printf("     With the udev rule installed, also: /dev/%s\r\n", now);
+            } else {
+                uart_cli_send("OK: alias cleared — reboot to apply (USB: Raiden Pico, unnamed)\r\n");
+            }
         } else if (parts->count != 3) {
             uart_cli_send("ERROR: Usage: SET <PAUSE|WIDTH|GAP|COUNT|VMIN> <value>\r\n");
             uart_cli_send("       PAUSE/WIDTH/GAP value is system clock cycles (150MHz = 6.67ns per cycle)\r\n");
             uart_cli_send("       VMIN value is millivolts (0 = disabled)\r\n");
+            uart_cli_send("       SET NAME <alias> sets the per-board USB alias (see HELP)\r\n");
             goto api_response;
         } else {
             uint32_t value;
@@ -1099,7 +1164,7 @@ void command_parser_execute(cmd_parts_t *parts) {
                             cfg->vmin_mv == 0 ? "disabled" : "ADC-gated CPU drop");
             uart_cli_printf("COUNT: %u\r\n", cfg->count);
         } else if (parts->count != 2) {
-            uart_cli_send("ERROR: Usage: GET <PAUSE|WIDTH|GAP|COUNT|VMIN>\r\n");
+            uart_cli_send("ERROR: Usage: GET <PAUSE|WIDTH|GAP|COUNT|VMIN|NAME>\r\n");
             goto api_response;
         } else {
             if (strcmp(parts->parts[1], "PAUSE") == 0) {
@@ -1116,8 +1181,15 @@ void command_parser_execute(cmd_parts_t *parts) {
                 }
             } else if (strcmp(parts->parts[1], "COUNT") == 0) {
                 uart_cli_printf("%u\r\n", cfg->count);
+            } else if (strcmp(parts->parts[1], "NAME") == 0) {
+                const char *a = board_config_alias();
+                if (a[0]) {
+                    uart_cli_printf("%s  (USB: Raiden Pico / %s)\r\n", a, a);
+                } else {
+                    uart_cli_send("(unset)  (USB: Raiden Pico)\r\n");
+                }
             } else {
-                api_error_printf("ERROR: Unknown variable '%s' (use PAUSE/WIDTH/GAP/COUNT/VMIN)\r\n", parts->parts[1]);
+                api_error_printf("ERROR: Unknown variable '%s' (use PAUSE/WIDTH/GAP/COUNT/VMIN/NAME)\r\n", parts->parts[1]);
             }
         }
 

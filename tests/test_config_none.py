@@ -1077,3 +1077,53 @@ class TestI2CStretchDly:
         r = raiden.cmd("TARGET I2C DLY 50")
         assert "ERROR" in r and "STM32" in r
         raiden.cmd("TARGET STM32F4")   # restore a sane type for following tests
+
+
+# ── Board identity: per-board USB alias (persisted to flash) ─────────
+#
+# SET NAME writes the alias to the top flash sector; the USB product string
+# (iProduct) only changes on the next reboot, which these USB-only tests can't
+# force. So we assert on the CLI text (which reflects the RAM cache immediately),
+# not on the enumerated descriptor. Flash is written here, so keep writes few;
+# the final test leaves the alias cleared so the bench starts from a clean slate.
+
+class TestBoardIdentity:
+
+    def test_set_get_name(self, raiden):
+        r = raiden.cmd("SET NAME bench-test1")
+        assert "OK" in r and "bench-test1" in r
+        assert "reboot" in r.lower()          # reboot-to-apply notice
+        assert "bench-test1" in raiden.cmd("GET NAME")
+
+    def test_name_shows_in_status(self, raiden):
+        raiden.cmd("SET NAME statcheck")
+        r = raiden.cmd("STATUS", wait=2)
+        assert "statcheck" in r
+        assert "USB Serial" in r              # the unique chip-ID serial line
+        assert "USB Mfr/Prod" in r
+
+    def test_set_name_missing_arg_errors(self, raiden):
+        r = raiden.cmd("SET NAME")
+        assert "ERROR" in r and "Usage" in r
+
+    def test_set_name_with_space_errors(self, raiden):
+        # A space splits into an extra token -> too many args -> explicit error,
+        # never a silent partial set.
+        before = raiden.cmd("GET NAME")
+        r = raiden.cmd("SET NAME has space")
+        assert "ERROR" in r
+        assert raiden.cmd("GET NAME") == before   # unchanged
+
+    @pytest.mark.parametrize("bad", ["bad!char", "has/slash", "x" * 40])
+    def test_set_name_invalid_rejected(self, raiden, bad):
+        raiden.cmd("SET NAME known")
+        r = raiden.cmd(f"SET NAME {bad}")
+        assert "ERROR" in r and "Invalid" in r
+        assert "known" in raiden.cmd("GET NAME")   # rejected set left alias intact
+
+    def test_clear_name(self, raiden):
+        # '-' clears; also returns the bench to a clean slate for later runs.
+        raiden.cmd("SET NAME willclear")
+        r = raiden.cmd("SET NAME -")
+        assert "OK" in r and "cleared" in r.lower()
+        assert "unset" in raiden.cmd("GET NAME").lower()

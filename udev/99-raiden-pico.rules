@@ -1,0 +1,28 @@
+# Raiden Pico — bare /dev/<alias> symlink per board.
+#
+# A Raiden Pico aliased with `SET NAME <alias>` advertises USB manufacturer
+# "Raiden Pico" and product "<alias>", so udev derives ID_MODEL = "<alias>"
+# directly. This rule just mirrors ID_MODEL into /dev/<alias>, so a bench target
+# can be opened by name (e.g. /dev/bench-f4) regardless of which ttyACM<n> it
+# landed on. The stable /dev/serial/by-id/ port (usb-Raiden_Pico_<alias>_<serial>)
+# is created by the base udev rules and is unaffected.
+#
+# No helper or string surgery: the alias IS the product string, so a static
+# SYMLINK assignment suffices. Install: see udev/README.md.
+#
+# An unaliased board advertises product "Raiden Pico" (ID_MODEL "Raiden_Pico"),
+# which the ID_MODEL!="Raiden_Pico" guard skips — it keeps its by-id port but
+# gets no /dev/<alias>.
+
+ACTION=="remove", GOTO="raiden_pico_end"
+SUBSYSTEM!="tty", GOTO="raiden_pico_end"
+
+# Only boards with a real alias get a /dev/<alias>. An un-aliased board's product
+# is "unnamed" (ID_MODEL "unnamed"); we skip it, because udev does NOT auto-number
+# duplicate symlinks — two unnamed boards would both claim /dev/unnamed and only
+# one would win. Unnamed boards are still uniquely reachable via their by-id port
+# (serial-suffixed). Named boards get a unique /dev/<alias>.
+ENV{ID_VENDOR}=="Raiden_Pico", ENV{ID_MODEL}!="unnamed", ENV{ID_MODEL}=="?*", \
+  SYMLINK+="$env{ID_MODEL}"
+
+LABEL="raiden_pico_end"

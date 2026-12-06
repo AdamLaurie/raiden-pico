@@ -40,14 +40,8 @@ void uart_cli_init(void) {
     browsing_history = false;
     escape_state = STATE_NORMAL;
 
-    // Send welcome message
-    printf("\r\n");
-    printf("=================================\r\n");
-    printf("  Raiden Pico - Fault Injection\r\n");
-    printf("  C/C++ Edition\r\n");
-    printf("=================================\r\n");
-    printf("> ");
-    fflush(stdout);
+    // No welcome banner here — main() prints the compact boot banner (version +
+    // reduced status) and the first prompt after all subsystems are up.
 }
 
 void uart_cli_send(const char *str) {
