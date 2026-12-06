@@ -49,7 +49,8 @@ typedef struct {
     // --- Crowbar bench declaration ---
     uint8_t  crowbar_flagged;      // bool: a crowbar MOSFET is wired on GP12
     uint8_t  crowbar_psu_source;   // psu_source_t
-    uint8_t  _reserved[2];         // keep crc32 4-byte aligned
+    uint8_t  crowbar_active_high;  // bool: crowbar gate (GP12) polarity
+    uint8_t  _reserved[1];         // keep crc32 4-byte aligned
 
     // --- Integrity (MUST be the last field) ---
     uint32_t crc32;      // CRC-32 over every preceding byte

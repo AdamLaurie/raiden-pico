@@ -33,4 +33,9 @@ void command_parser_execute(cmd_parts_t *parts);
 // boot banner share this).
 const char *command_parser_version(void);
 
+// Seed the live subsystems (glitch engine + crowbar bench declaration) from the
+// persistent board_config() store. Call once at boot, AFTER glitch_init() and
+// target_init() have set their own hard-coded defaults.
+void command_parser_apply_saved_config(void);
+
 #endif // COMMAND_PARSER_H

@@ -9,6 +9,11 @@ PROJECT_DIR="$( cd "$SCRIPT_DIR/.." && pwd )"
 BUILD_DIR="${1:-$PROJECT_DIR/build}"
 UF2_FILE="$BUILD_DIR/raiden_pico.uf2"
 
+# Where captured configs are parked, keyed by chip serial, so that if a flash's
+# own REBOOT BL fails, the config survives for a later BOOTSEL-mode recovery flash
+# to auto-apply (see the recovery block after "Flash complete"). Git-ignored.
+RECIPE_DIR="$PROJECT_DIR/.raiden-recipes"
+
 # udisks2 mounts removable media under /run/media/$USER on some systems and
 # /media/$USER on others — check both rather than hardcoding one.
 CANDIDATE_MOUNTS=("/run/media/${USER}/RP2350" "/media/${USER}/RP2350")
@@ -37,23 +42,35 @@ for candidate in "${CANDIDATE_MOUNTS[@]}"; do
     fi
 done
 
-# A reflash erases the whole chip, wiping the persistent alias (SET NAME). So
-# before rebooting, grab the board's current alias AND its chip serial (stable
-# across reflash) so we can reconnect to THIS board afterwards and restore the
-# name. Only possible if the board is live on FLASH_PORT (not already in BOOTSEL).
-SAVED_ALIAS=""
+# A reflash erases the whole chip, wiping the persistent settings store (alias +
+# glitch defaults + crowbar declaration). So before rebooting, capture the board's
+# current config as a REPLAYABLE recipe (the exact SET / TARGET CROWBAR commands
+# to recreate it) AND its chip serial (stable across reflash) so we can reconnect
+# to THIS board afterwards and replay the recipe. Only possible if the board is
+# live on FLASH_PORT (not already in BOOTSEL).
+#
+# The alias is read via GET NAME (works on firmware predating CONFIG too, so an
+# upgrade flash still preserves the name); the glitch + crowbar settings come from
+# the CONFIG dump (silently empty on firmware without it — those are defaults then).
 SAVED_SERIAL=""
+SAVED_RECIPE="$(mktemp)"
+trap 'rm -f "$SAVED_RECIPE"' EXIT
+SAVED_COUNT=0
 if [ -z "$ALREADY_MOUNTED" ] && [ -c "$FLASH_PORT" ]; then
     SAVED_SERIAL="$(udevadm info -q property -n "$FLASH_PORT" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p')"
-    SAVED_ALIAS="$(python3 -c '
+    python3 -c '
 import sys, re, time
 try:
     import serial
     s = serial.Serial(sys.argv[1], 115200, timeout=1)
-    time.sleep(0.3); s.reset_input_buffer()
-    s.write(b"GET NAME\r\n"); time.sleep(0.4)
-    resp = s.read(400).decode("utf-8", "replace"); s.close()
-    for ln in resp.splitlines():
+    def ask(cmd, wait=0.5, n=1600):
+        s.reset_input_buffer()
+        s.write((cmd + "\r\n").encode()); time.sleep(wait)
+        return s.read(n).decode("utf-8", "replace")
+    time.sleep(0.3)
+    recipe = []
+    # Alias first, via GET NAME (stable, present on older firmware too).
+    for ln in ask("GET NAME").splitlines():
         ln = ln.strip()
         if not ln or ln.startswith("GET") or ln.startswith(">"):
             continue
@@ -61,13 +78,35 @@ try:
             break
         tok = ln.split()[0]
         if re.fullmatch(r"[A-Za-z0-9._-]{1,31}", tok):
-            print(tok)
+            recipe.append("SET NAME %s" % tok)
         break
+    # Glitch params + crowbar from CONFIG (ignored on firmware without CONFIG).
+    for ln in ask("CONFIG").splitlines():
+        ln = ln.strip()
+        if ln.startswith("SET NAME"):
+            continue  # alias already captured above
+        if ln.startswith("SET ") or ln.startswith("TARGET CROWBAR "):
+            recipe.append(ln)
+    s.close()
+    for line in recipe:
+        print(line)
 except Exception:
     pass
-' "$FLASH_PORT")"
-    if [ -n "$SAVED_ALIAS" ]; then
-        echo "Saved alias '$SAVED_ALIAS' (serial ${SAVED_SERIAL:-?}) — will restore after flash"
+' "$FLASH_PORT" > "$SAVED_RECIPE" 2>/dev/null
+    # grep -c prints "0" and exits 1 on no match; the command substitution still
+    # captures that "0", so DON'T add `|| echo 0` (that would append a second line
+    # -> "0\n0" -> "integer expression expected" at the -gt test below).
+    SAVED_COUNT=$(grep -c . "$SAVED_RECIPE" 2>/dev/null)
+    [ -z "$SAVED_COUNT" ] && SAVED_COUNT=0
+    if [ "$SAVED_COUNT" -gt 0 ]; then
+        echo "Saved config: $SAVED_COUNT setting(s) (serial ${SAVED_SERIAL:-?}) — will restore after flash"
+        # Park a persistent copy keyed by serial. If this flash's REBOOT BL fails,
+        # it stays behind for a BOOTSEL-mode recovery flash to auto-apply; it is
+        # removed once the config is successfully restored (normal or recovery).
+        if [ -n "$SAVED_SERIAL" ]; then
+            mkdir -p "$RECIPE_DIR"
+            cp "$SAVED_RECIPE" "$RECIPE_DIR/$SAVED_SERIAL.recipe"
+        fi
     fi
 fi
 
@@ -81,10 +120,14 @@ else
     echo "  Device may already be in bootloader mode or not connected"
 fi
 
-# Wait for mount
+# Wait for mount. 20s, not 10 — on this host BOOTSEL enumeration + udisks mount
+# routinely lands around 11-13s after REBOOT BL, and a window that expires just
+# before the mount appears is doubly bad: the flash fails AND, on the retry, the
+# board is now mid-BOOTSEL so flash.sh skips the config capture/restore.
 echo "Waiting for RP2350 bootloader mount..."
 MOUNT_POINT=""
-for i in {1..10}; do
+MOUNT_TIMEOUT=20
+for i in $(seq 1 "$MOUNT_TIMEOUT"); do
     for candidate in "${CANDIDATE_MOUNTS[@]}"; do
         if [ -d "$candidate" ]; then
             MOUNT_POINT="$candidate"
@@ -96,9 +139,27 @@ for i in {1..10}; do
         break
     fi
     sleep 1
-    if [ $i -eq 10 ]; then
-        echo "✗ RP2350 not mounted after 10 seconds"
-        echo "  Check if device is in bootloader mode (hold BOOTSEL button)"
+    if [ "$i" -eq "$MOUNT_TIMEOUT" ]; then
+        echo "✗ RP2350 not mounted after ${MOUNT_TIMEOUT} seconds (REBOOT BL may not have taken)"
+        # Identify the specific board that failed, so the recovery is unambiguous
+        # with other Raidens attached.
+        RECOVER_ALIAS="$(sed -n 's/^SET NAME //p' "$SAVED_RECIPE" 2>/dev/null | head -1)"
+        RECOVER_WHO="${SAVED_SERIAL:-the target board}"
+        [ -n "$RECOVER_ALIAS" ] && RECOVER_WHO="$RECOVER_ALIAS (serial ${SAVED_SERIAL:-?})"
+        echo ""
+        echo "  Recovery — get THIS board ($RECOVER_WHO) into BOOTSEL by hand (unplug it,"
+        echo "  hold its BOOTSEL button, replug — it mounts as RP2350), then run:"
+        echo ""
+        echo "      ( cd \"$BUILD_DIR\" && make flash )"
+        if [ "$SAVED_COUNT" -gt 0 ] && [ -n "$SAVED_SERIAL" ]; then
+            echo ""
+            echo "  This board's config was captured and parked at"
+            echo "      $RECIPE_DIR/$SAVED_SERIAL.recipe"
+            echo "  The recovery flash above will AUTO-APPLY it once the board re-enumerates."
+            echo "  (If you'd rather restore by hand, paste these into its serial + CONFIG SAVE:)"
+            echo ""
+            sed 's/^/      /' "$SAVED_RECIPE"
+        fi
         exit 1
     fi
 done
@@ -121,56 +182,117 @@ if [ "$flashed" -ne 1 ]; then
     echo "✗ Flash FAILED — could not copy UF2 to $MOUNT_POINT"
     [ -s "$CP_ERR" ] && echo "  $(cat "$CP_ERR")"
     rm -f "$CP_ERR"
+    # The board is already mounted in BOOTSEL — a clean retry is just another flash.
+    echo ""
+    echo "  Recovery — the board is in BOOTSEL now; retry:"
+    echo "      ( cd \"$BUILD_DIR\" && make flash )"
+    if [ "$SAVED_COUNT" -gt 0 ]; then
+        echo "  then re-apply this board's settings over its serial:"
+        sed 's/^/      /' "$SAVED_RECIPE"
+        echo "      CONFIG SAVE"
+    fi
     exit 1
 fi
 rm -f "$CP_ERR"
 echo "✓ Flash complete"
 
-# A reflash wiped the alias. If we captured one before rebooting, find THIS board
-# again by its chip serial (unchanged by reflash) once it re-enumerates, restore
-# the alias with SET NAME, and reboot to apply (so lsusb / by-id / /dev/<alias>
-# come back). We reconnect by serial — never by ttyACM number — so this is safe
-# with other Raiden boards attached. Requires the captured serial; without it we
-# can't be sure which board is which, so we only advise a manual re-set.
-if [ -n "$SAVED_ALIAS" ]; then
+# A reflash wiped the settings store. We restore it by finding the board again by
+# its chip serial (unchanged by reflash) once it re-enumerates, replaying the
+# captured SET / TARGET CROWBAR commands, CONFIG SAVE'ing them as the power-on
+# defaults, and rebooting to apply (so lsusb / by-id / /dev/<alias> come back with
+# the name). Reconnect is by serial — never ttyACM number — so it is multi-board
+# safe. Two entry points share the replay: the normal post-reboot restore, and the
+# BOOTSEL-mode recovery that auto-applies a recipe parked by an earlier failed flash.
+
+# replay_recipe_to_serial <recipe_file> <chip_serial>
+#   Reconnect to the board with that serial, replay the recipe, CONFIG SAVE, reboot.
+#   Returns 0 on full success, 2 if the board never re-enumerated, 1 on replay error.
+replay_recipe_to_serial() {
+    local recipe="$1" serial="$2" port="" link i
+    for i in $(seq 1 25); do
+        for link in /dev/serial/by-id/*"$serial"*-if00; do
+            [ -e "$link" ] && port="$(readlink -f "$link")" && break
+        done
+        [ -n "$port" ] && [ -c "$port" ] && break
+        port=""
+        sleep 1
+    done
+    [ -z "$port" ] && return 2
+    # Firmware waits ~2s after enumeration before the CLI is ready.
+    sleep 3
+    python3 -c '
+import sys, time
+import serial
+port, recipe_file = sys.argv[1], sys.argv[2]
+with open(recipe_file) as f:
+    cmds = [l.strip() for l in f if l.strip()]
+s = serial.Serial(port, 115200, timeout=1)
+time.sleep(0.3); s.reset_input_buffer()
+fail = False
+for cmd in cmds:
+    s.write((cmd + "\r\n").encode()); s.flush(); time.sleep(0.4)
+    resp = s.read(400).decode("utf-8", "replace")
+    if "ERROR" in resp:
+        last = resp.strip().splitlines()[-1] if resp.strip() else "no reply"
+        sys.stderr.write("  replay failed: %s -> %s\n" % (cmd, last)); fail = True
+# Persist as the power-on defaults, then reboot to apply the USB name.
+s.write(b"CONFIG SAVE\r\n"); s.flush(); time.sleep(0.6)
+if "ERROR" in s.read(400).decode("utf-8", "replace"):
+    sys.stderr.write("  CONFIG SAVE failed\n"); fail = True
+s.write(b"REBOOT\r\n"); s.flush(); time.sleep(0.3)
+s.close()
+sys.exit(1 if fail else 0)
+' "$port" "$recipe"
+}
+
+if [ "$SAVED_COUNT" -gt 0 ]; then
+    # Normal path: we captured the config live from this board before rebooting it.
     if [ -z "$SAVED_SERIAL" ]; then
-        echo "⚠ No chip serial captured — re-set the alias manually: SET NAME $SAVED_ALIAS"
+        echo "⚠ No chip serial captured — restore the config manually:"
+        sed 's/^/    /' "$SAVED_RECIPE"
     else
-        echo "Restoring alias '$SAVED_ALIAS' (serial $SAVED_SERIAL)..."
-        RECONNECT_PORT=""
+        echo "Restoring $SAVED_COUNT setting(s) (serial $SAVED_SERIAL)..."
+        if replay_recipe_to_serial "$SAVED_RECIPE" "$SAVED_SERIAL"; then
+            echo "✓ Config restored & saved ($SAVED_COUNT setting(s)) — board rebooting to apply"
+            rm -f "$RECIPE_DIR/$SAVED_SERIAL.recipe"   # applied — no longer pending
+        else
+            echo "⚠ Could not auto-restore (serial $SAVED_SERIAL); recipe parked at"
+            echo "    $RECIPE_DIR/$SAVED_SERIAL.recipe — restore manually:"
+            sed 's/^/    /' "$SAVED_RECIPE"
+        fi
+    fi
+elif [ -n "$ALREADY_MOUNTED" ] && [ -d "$RECIPE_DIR" ]; then
+    # Recovery path: this flash hit a board ALREADY in BOOTSEL, so no config could
+    # be captured now. If an earlier failed flash parked a recipe, and that board
+    # just re-enumerated freshly flashed (USB product "unnamed"), auto-apply it.
+    shopt -s nullglob
+    pending=("$RECIPE_DIR"/*.recipe)
+    if [ "${#pending[@]}" -gt 0 ]; then
+        echo "Recovery: a saved config is pending — waiting for the flashed board to re-enumerate..."
+        matched=""
         for i in $(seq 1 25); do
-            for link in /dev/serial/by-id/*"$SAVED_SERIAL"*-if00; do
-                if [ -e "$link" ]; then
-                    RECONNECT_PORT="$(readlink -f "$link")"
+            for recipe in "${pending[@]}"; do
+                rserial="$(basename "$recipe" .recipe)"
+                if [ -e "/dev/serial/by-id/usb-Raiden_Pico_unnamed_${rserial}-if00" ]; then
+                    matched="$recipe"
                     break
                 fi
             done
-            [ -n "$RECONNECT_PORT" ] && [ -c "$RECONNECT_PORT" ] && break
-            RECONNECT_PORT=""
+            [ -n "$matched" ] && break
             sleep 1
         done
-        if [ -z "$RECONNECT_PORT" ]; then
-            echo "⚠ Board (serial $SAVED_SERIAL) did not re-enumerate — re-set manually: SET NAME $SAVED_ALIAS"
-        else
-            # Firmware waits ~2s after enumeration before the CLI is ready.
-            sleep 3
-            if python3 -c '
-import sys, time
-import serial
-port, alias = sys.argv[1], sys.argv[2]
-s = serial.Serial(port, 115200, timeout=1)
-time.sleep(0.3); s.reset_input_buffer()
-s.write(("SET NAME %s\r\n" % alias).encode()); s.flush(); time.sleep(0.6)
-resp = s.read(400).decode("utf-8", "replace")
-if "ERROR" in resp:
-    s.close(); sys.exit(1)
-s.write(b"REBOOT\r\n"); s.flush(); time.sleep(0.3)
-s.close()
-' "$RECONNECT_PORT" "$SAVED_ALIAS"; then
-                echo "✓ Alias '$SAVED_ALIAS' restored (board rebooting to apply)"
+        if [ -n "$matched" ]; then
+            rserial="$(basename "$matched" .recipe)"
+            echo "Recovery: applying saved config for board $rserial..."
+            if replay_recipe_to_serial "$matched" "$rserial"; then
+                echo "✓ Recovered config for $rserial — board rebooting to apply"
+                rm -f "$matched"
             else
-                echo "⚠ Failed to restore alias on $RECONNECT_PORT — re-set manually: SET NAME $SAVED_ALIAS"
+                echo "⚠ Could not apply saved recipe for $rserial — it remains pending at $matched"
             fi
+        else
+            echo "Recovery: no pending-config board re-enumerated as freshly-flashed — nothing to apply."
         fi
     fi
+    shopt -u nullglob
 fi

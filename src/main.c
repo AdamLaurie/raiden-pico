@@ -56,6 +56,11 @@ int main() {
     chipshot_uart_init();
     target_init();
 
+    // Seed the live glitch + crowbar state from the persistent store. glitch_init()
+    // and target_init() above installed hard-coded defaults; this overrides them
+    // with any saved CONFIG (a fresh board's store == those defaults, so no-op).
+    command_parser_apply_saved_config();
+
     // Blink LED to indicate ready
     for (int i = 0; i < 3; i++) {
         status_led_set(false);

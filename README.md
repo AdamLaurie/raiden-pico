@@ -158,10 +158,11 @@ name rather than by hex serial.
 
 **`SET NAME <alias>`** - Persist a per-board USB alias
 - Stored in the top flash sector; survives reboot/power-cycle. A BOOTSEL UF2
-  flash erases the whole device, but **`make flash` preserves the alias** — it
-  reads the name before rebooting and re-applies it afterward (reconnecting to
-  the same board by chip serial). Only a hand-copied UF2 / BOOTSEL-button flash
-  needs a manual `SET NAME` afterward.
+  flash erases the whole device, but **`make flash` preserves it** — it captures
+  the board's config (name + glitch defaults + crowbar declaration) before
+  rebooting and replays it afterward (reconnecting to the same board by chip
+  serial). Only a hand-copied UF2 / BOOTSEL-button flash needs a manual re-set.
+  See [Persistent Config](#persistent-config) below.
 - Allowed characters: `A-Z a-z 0-9 . _ -`, max 31 chars. Anything else is an ERROR.
 - `SET NAME -` (a lone dash) clears the alias.
 - **Takes effect on the next reboot/replug** — USB descriptors are read once at
@@ -180,6 +181,51 @@ name rather than by hex serial.
 **`GET NAME`** - Show the current alias and USB product name (unset → `Raiden Pico`).
 
 `STATUS` also prints `USB Alias`, `USB Product` and `USB Serial`.
+
+#### Persistent Config
+
+The same top-sector store that holds the alias also holds the **default glitch
+parameters** (`PAUSE/WIDTH/GAP/VMIN/COUNT`) and the **crowbar bench declaration**
+(`TARGET CROWBAR …`). On boot the live subsystems are seeded from this store, so
+a board powers up with your saved settings instead of the hard-coded defaults.
+
+**`CONFIG`** - Dump the current *live* settings as a **replayable recipe** — the
+exact commands to recreate them (this is what `make flash` captures and replays):
+
+```
+> CONFIG
+# Raiden config (replayable — paste these back to restore)
+SET NAME bench-f4
+SET PAUSE 0
+SET WIDTH 100
+SET GAP 100
+SET VMIN 0
+SET COUNT 1
+TARGET CROWBAR OFF
+# saved: matches live
+```
+
+The `# saved:` footer says whether the live settings match what a reboot would
+restore (i.e. whether you have unsaved changes).
+
+**`CONFIG SAVE`** - Snapshot the current live settings to flash as the power-on
+defaults. Blocked while `ARMED` (flash erase must not race the glitch engine).
+
+**`CONFIG RESTORE`** - Reload the saved settings into the live subsystems
+immediately — no reboot. Use to discard unsaved live changes.
+
+**`CONFIG WIPE`** - Reset the glitch defaults + crowbar declaration to factory
+defaults but **keep the board name**.
+
+**`CONFIG WIPEALL`** - Factory reset **including** the board name (reboot to apply
+the USB name change).
+
+Any unrecognized sub-command, or a trailing junk argument, is an explicit `ERROR`.
+
+> **Across `make flash`:** `make flash` reads `CONFIG` before rebooting the board,
+> flashes, reconnects to the same board by chip serial, replays the captured
+> `SET`/`TARGET CROWBAR` commands, then `CONFIG SAVE`. So a normal `make flash`
+> preserves your whole config; only a hand-copied UF2 does not.
 
 #### Glitch Configuration
 

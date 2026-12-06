@@ -22,7 +22,7 @@
 #define BOARD_CONFIG_FLASH_ADDR   ((const uint8_t *)(XIP_BASE + BOARD_CONFIG_FLASH_OFFSET))
 
 #define BOARD_CONFIG_MAGIC   0x4E444941u  // 'A','I','D','N' little-endian ("RAIDeN"-ish)
-#define BOARD_CONFIG_VERSION 1u
+#define BOARD_CONFIG_VERSION 2u  // v2: added crowbar_active_high (gate polarity)
 
 // The record must fit in a single flash page (256 B) so a save is one erase +
 // one program. If it ever grows past a page, the program loop below must be
@@ -67,9 +67,10 @@ void board_config_defaults(board_config_t *cfg) {
     cfg->glitch_count   = 1;
 
     // MUST mirror target_uart.c's crowbar defaults (session default = EXTERNAL,
-    // not flagged).
-    cfg->crowbar_flagged    = 0;
-    cfg->crowbar_psu_source = (uint8_t)PSU_SRC_EXTERNAL;
+    // not flagged, gate active-HIGH).
+    cfg->crowbar_flagged     = 0;
+    cfg->crowbar_psu_source  = (uint8_t)PSU_SRC_EXTERNAL;
+    cfg->crowbar_active_high = 1;
 
     cfg->crc32 = config_crc(cfg);
 }

@@ -1,3 +1,35 @@
+## [0.28] — 2026-12-06 — Full persistent config (CONFIG) + preserved across make flash
+
+The settings store added in 0.27 held only the alias; its reserved glitch-default
+and crowbar fields are now wired, and a `CONFIG` command manages the whole record.
+
+### Added
+- **`CONFIG` command** (`src/command_parser.c`):
+  - `CONFIG` — dump the live settings as a **replayable recipe** (the exact
+    `SET …` / `TARGET CROWBAR …` commands to recreate them), with a `# saved:`
+    footer noting whether live differs from what a reboot would restore.
+  - `CONFIG SAVE` — snapshot live glitch params + crowbar into flash as the
+    power-on defaults (blocked while `ARMED`).
+  - `CONFIG RESTORE` — reload the saved record into the live subsystems with no
+    reboot.
+  - `CONFIG WIPE` — factory-reset glitch + crowbar but **keep the board name**.
+  - `CONFIG WIPEALL` — factory reset **including** the name.
+  - Unknown sub-command / trailing junk arg → explicit `ERROR` (routed through
+    `match_and_replace`). Covered by `tests/test_config_none.py::TestConfigStore`.
+- **Boot seeding** — `command_parser_apply_saved_config()` seeds the live glitch
+  engine + crowbar declaration from the store after `glitch_init()`/`target_init()`,
+  so a board powers up with its saved settings. A fresh board's store equals the
+  hard-coded defaults, so behaviour is unchanged there.
+- **`make flash` now preserves the whole config**, not just the alias
+  (`scripts/flash.sh`): it captures `CONFIG` (plus `GET NAME`, which also works on
+  pre-`CONFIG` firmware) before rebooting, and after flashing + reconnecting by
+  chip serial it replays the recipe and `CONFIG SAVE`s it.
+
+### Changed
+- `board_config_t` v2: added `crowbar_active_high` (gate polarity) so the full
+  crowbar declaration (flag + PSU source + polarity) round-trips. Version guard
+  bumped; an older v1 record reads as defaults (forward-compat by design).
+
 ## [0.27] — 2026-12-06 — Per-board USB alias (tell multiple bench targets apart)
 
 Multiple Raiden Picos on one host used to enumerate as indistinguishable

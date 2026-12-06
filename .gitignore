@@ -74,3 +74,6 @@ jtag_glitch_log_*.html
 # Claude Code local tooling / session artifacts (not part of the firmware project)
 .claude/
 blocked-session.txt
+
+# Parked per-board config recipes for make flash recovery (scripts/flash.sh)
+.raiden-recipes/

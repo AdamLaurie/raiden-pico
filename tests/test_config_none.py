@@ -1127,3 +1127,88 @@ class TestBoardIdentity:
         r = raiden.cmd("SET NAME -")
         assert "OK" in r and "cleared" in r.lower()
         assert "unset" in raiden.cmd("GET NAME").lower()
+
+
+class TestConfigStore:
+    """CONFIG persist/restore/wipe. These mutate the board's persisted settings,
+    so an autouse fixture snapshots the live config as a replayable recipe and
+    replays it afterward — the bench board's name + defaults are left intact."""
+
+    @pytest.fixture(autouse=True)
+    def _preserve_config(self, raiden):
+        # Capture via dedicated GET queries (robust) rather than scraping the
+        # multi-line CONFIG dump (which can truncate and silently drop a line),
+        # so the bench board's name + glitch defaults are reliably restored. These
+        # tests don't touch the crowbar, so it is left alone.
+        import re
+
+        def get_num(cmd):
+            lines = [l for l in raiden.cmd(cmd).splitlines() if l.strip()]
+            for l in reversed(lines):
+                m = re.search(r"(\d+)", l)
+                if m and not l.strip().startswith(cmd):
+                    return m.group(1)
+            return None
+
+        alias = None
+        for ln in raiden.cmd("GET NAME").splitlines():
+            t = ln.strip()
+            if not t or t.startswith("GET") or t.startswith(">"):
+                continue
+            if "unset" in t.lower():
+                break
+            tok = t.split()[0]
+            if re.fullmatch(r"[A-Za-z0-9._-]{1,31}", tok):
+                alias = tok
+            break
+        params = {p: get_num(f"GET {p}") for p in ("PAUSE", "WIDTH", "GAP", "VMIN", "COUNT")}
+        yield
+        raiden.cmd(f"SET NAME {alias}" if alias else "SET NAME -")
+        for p, v in params.items():
+            if v is not None:
+                raiden.cmd(f"SET {p} {v}")
+        raiden.cmd("CONFIG SAVE")
+
+    def test_config_dump_is_replayable(self, raiden):
+        raiden.cmd("SET WIDTH 123")
+        r = raiden.cmd("CONFIG")
+        # The dump is literally the commands to recreate the live state.
+        assert "SET WIDTH 123" in r
+        assert "SET PAUSE" in r and "SET GAP" in r and "SET COUNT" in r
+        assert "TARGET CROWBAR" in r
+        assert "# saved" in r               # live-vs-saved footer
+
+    def test_config_save_and_restore(self, raiden):
+        raiden.cmd("SET WIDTH 100")
+        assert "OK" in raiden.cmd("CONFIG SAVE")
+        raiden.cmd("SET WIDTH 222")
+        assert "222" in raiden.cmd("GET WIDTH")
+        r = raiden.cmd("CONFIG RESTORE")
+        assert "OK" in r
+        assert "100" in raiden.cmd("GET WIDTH")      # reverted to the saved value
+
+    def test_config_wipe_keeps_name(self, raiden):
+        raiden.cmd("SET NAME keepme")
+        raiden.cmd("SET WIDTH 321")
+        raiden.cmd("CONFIG SAVE")
+        r = raiden.cmd("CONFIG WIPE")
+        assert "OK" in r and "keepme" in r
+        assert "keepme" in raiden.cmd("GET NAME")    # identity preserved
+        assert "100" in raiden.cmd("GET WIDTH")      # params reset to default
+
+    def test_config_wipeall_clears_name(self, raiden):
+        raiden.cmd("SET NAME gonesoon")
+        raiden.cmd("CONFIG SAVE")
+        r = raiden.cmd("CONFIG WIPEALL")
+        assert "OK" in r
+        assert "unset" in raiden.cmd("GET NAME").lower()   # name cleared too
+
+    def test_config_unknown_subcommand_errors(self, raiden):
+        r = raiden.cmd("CONFIG BOGUS")
+        assert "ERROR" in r
+
+    def test_config_extra_arg_errors(self, raiden):
+        # A valid sub-command with a trailing junk token must error, not silently
+        # ignore the extra arg.
+        r = raiden.cmd("CONFIG SAVE EXTRA")
+        assert "ERROR" in r
