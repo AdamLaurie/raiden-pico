@@ -42,6 +42,23 @@ for candidate in "${CANDIDATE_MOUNTS[@]}"; do
     fi
 done
 
+# List the chip serials of every Raiden currently enumerated as a serial port.
+raiden_serials() {
+    local link s
+    for link in /dev/serial/by-id/usb-Raiden_Pico_*-if00; do
+        [ -e "$link" ] || continue
+        s="$(printf '%s\n' "$link" | sed -E 's/.*_([0-9A-Fa-f]{16})-if0[0-9]$/\1/')"
+        [ -n "$s" ] && printf '%s\n' "$s"
+    done
+}
+
+# Snapshot serials present BEFORE we touch anything. A board flashed from BOOTSEL
+# has no serial port now (it is mass storage) and will appear as a NEW serial once
+# it reboots — that is how the recovery block below identifies exactly which board
+# was just flashed, independent of ttyACM numbering or the ALREADY_MOUNTED flag
+# (which misses a board whose own REBOOT BL lands only after our mount-wait).
+PRE_SERIALS="$(raiden_serials | sort -u | tr '\n' ' ')"
+
 # A reflash erases the whole chip, wiping the persistent settings store (alias +
 # glitch defaults + crowbar declaration). So before rebooting, capture the board's
 # current config as a REPLAYABLE recipe (the exact SET / TARGET CROWBAR commands
@@ -126,7 +143,7 @@ fi
 # board is now mid-BOOTSEL so flash.sh skips the config capture/restore.
 echo "Waiting for RP2350 bootloader mount..."
 MOUNT_POINT=""
-MOUNT_TIMEOUT=20
+MOUNT_TIMEOUT=30
 for i in $(seq 1 "$MOUNT_TIMEOUT"); do
     for candidate in "${CANDIDATE_MOUNTS[@]}"; do
         if [ -d "$candidate" ]; then
@@ -261,37 +278,41 @@ if [ "$SAVED_COUNT" -gt 0 ]; then
             sed 's/^/    /' "$SAVED_RECIPE"
         fi
     fi
-elif [ -n "$ALREADY_MOUNTED" ] && [ -d "$RECIPE_DIR" ]; then
-    # Recovery path: this flash hit a board ALREADY in BOOTSEL, so no config could
-    # be captured now. If an earlier failed flash parked a recipe, and that board
-    # just re-enumerated freshly flashed (USB product "unnamed"), auto-apply it.
+elif [ -d "$RECIPE_DIR" ]; then
+    # Recovery path: we flashed a board we did NOT capture from this run — it was
+    # already in BOOTSEL when we started, or its own REBOOT BL landed only after
+    # our mount-wait (so ALREADY_MOUNTED was empty and capture was skipped). The
+    # board that was just flashed is the one that NEWLY re-enumerates now (it had
+    # no serial port while in BOOTSEL). Identify it by serial vs the pre-flash
+    # snapshot — multi-board safe, never a stale recipe for some other board — and
+    # if an earlier failed flash parked ITS recipe, auto-apply it.
     shopt -s nullglob
     pending=("$RECIPE_DIR"/*.recipe)
     if [ "${#pending[@]}" -gt 0 ]; then
         echo "Recovery: a saved config is pending — waiting for the flashed board to re-enumerate..."
-        matched=""
+        newserial=""
         for i in $(seq 1 25); do
-            for recipe in "${pending[@]}"; do
-                rserial="$(basename "$recipe" .recipe)"
-                if [ -e "/dev/serial/by-id/usb-Raiden_Pico_unnamed_${rserial}-if00" ]; then
-                    matched="$recipe"
-                    break
-                fi
+            for s in $(raiden_serials); do
+                case " $PRE_SERIALS " in
+                    *" $s "*) : ;;                 # was present before — not the flashed board
+                    *) newserial="$s"; break ;;    # appeared after the flash — the flashed board
+                esac
             done
-            [ -n "$matched" ] && break
+            [ -n "$newserial" ] && break
             sleep 1
         done
-        if [ -n "$matched" ]; then
-            rserial="$(basename "$matched" .recipe)"
-            echo "Recovery: applying saved config for board $rserial..."
-            if replay_recipe_to_serial "$matched" "$rserial"; then
-                echo "✓ Recovered config for $rserial — board rebooting to apply"
-                rm -f "$matched"
+        if [ -z "$newserial" ]; then
+            echo "Recovery: the flashed board did not re-enumerate in time — pending recipe(s) kept."
+        elif [ -f "$RECIPE_DIR/$newserial.recipe" ]; then
+            echo "Recovery: applying parked config for board $newserial..."
+            if replay_recipe_to_serial "$RECIPE_DIR/$newserial.recipe" "$newserial"; then
+                echo "✓ Recovered config for $newserial — board rebooting to apply"
+                rm -f "$RECIPE_DIR/$newserial.recipe"
             else
-                echo "⚠ Could not apply saved recipe for $rserial — it remains pending at $matched"
+                echo "⚠ Could not apply parked recipe for $newserial — it remains pending"
             fi
         else
-            echo "Recovery: no pending-config board re-enumerated as freshly-flashed — nothing to apply."
+            echo "Recovery: flashed board $newserial has no parked config — nothing to recover."
         fi
     fi
     shopt -u nullglob
