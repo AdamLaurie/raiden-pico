@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Operating constraints (read first)
 
 - **Target hardware is a Pico 2 (RP2350), NOT a Pico (RP2040).** All firmware must target the RP2350.
-- **Always flash with `make flash`** (from `build/`). Never copy UF2s by hand.
+- **Always flash via the `flash-pico` subagent** — never run `make flash` (or copy a UF2) yourself. The subagent is the only sanctioned way to flash the Raiden Pico; it wraps `make flash` (which reboots the target via `REBOOT BL` over ttyACM0, then copies the UF2 to `/media/$USER/RP2350`).
 - **Use `/dev/ttyACM0`** for your own debugging/testing. **Close the tty when finished**, and never open it except for flashing or testing.
 - `PICO_SDK_PATH=/home/software/unpacked/pico-sdk`
 - You have full control of the Pico 2 and can flash + test it yourself. Verify everything works before notifying the user. Only ask for confirmation when external instruments (e.g. oscilloscope) are needed to validate something.
