@@ -44,6 +44,8 @@ add_executable(raiden_pico
     src/psu.c
     src/uart_mux.c
     src/i2c_bootloader.c
+    src/board_config.c
+    src/usb_descriptors.c
 )
 
 # Include directories
@@ -68,6 +70,7 @@ target_link_libraries(raiden_pico
     hardware_timer
     hardware_adc
     hardware_dma
+    hardware_flash
 )
 
 # Enable USB-only serial output (no UART stdio)
@@ -80,6 +83,11 @@ pico_enable_stdio_uart(raiden_pico 0)
 # immediately on host disconnect, so this never hangs a headless board.
 target_compile_definitions(raiden_pico PRIVATE
     PICO_STDIO_USB_STDOUT_TIMEOUT_US=10000000
+    # We supply our own USB descriptors (src/usb_descriptors.c) so each board
+    # can advertise a per-board product alias. This disables the SDK's built-in
+    # pico_stdio_usb descriptors, whose tud_descriptor_*_cb functions are not
+    # weak and would otherwise collide at link time.
+    PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0
 )
 
 # Create map/bin/hex/uf2 files

@@ -1,3 +1,79 @@
+## [0.28] — 2026-12-06 — Full persistent config (CONFIG) + preserved across make flash
+
+The settings store added in 0.27 held only the alias; its reserved glitch-default
+and crowbar fields are now wired, and a `CONFIG` command manages the whole record.
+
+### Added
+- **`CONFIG` command** (`src/command_parser.c`):
+  - `CONFIG` — dump the live settings as a **replayable recipe** (the exact
+    `SET …` / `TARGET CROWBAR …` commands to recreate them), with a `# saved:`
+    footer noting whether live differs from what a reboot would restore.
+  - `CONFIG SAVE` — snapshot live glitch params + crowbar into flash as the
+    power-on defaults (blocked while `ARMED`).
+  - `CONFIG RESTORE` — reload the saved record into the live subsystems with no
+    reboot.
+  - `CONFIG WIPE` — factory-reset glitch + crowbar but **keep the board name**.
+  - `CONFIG WIPEALL` — factory reset **including** the name.
+  - Unknown sub-command / trailing junk arg → explicit `ERROR` (routed through
+    `match_and_replace`). Covered by `tests/test_config_none.py::TestConfigStore`.
+- **Boot seeding** — `command_parser_apply_saved_config()` seeds the live glitch
+  engine + crowbar declaration from the store after `glitch_init()`/`target_init()`,
+  so a board powers up with its saved settings. A fresh board's store equals the
+  hard-coded defaults, so behaviour is unchanged there.
+- **`make flash` now preserves the whole config**, not just the alias
+  (`scripts/flash.sh`): it captures `CONFIG` (plus `GET NAME`, which also works on
+  pre-`CONFIG` firmware) before rebooting, and after flashing + reconnecting by
+  chip serial it replays the recipe and `CONFIG SAVE`s it.
+
+### Changed
+- `board_config_t` v2: added `crowbar_active_high` (gate polarity) so the full
+  crowbar declaration (flag + PSU source + polarity) round-trips. Version guard
+  bumped; an older v1 record reads as defaults (forward-compat by design).
+
+## [0.27] — 2026-12-06 — Per-board USB alias (tell multiple bench targets apart)
+
+Multiple Raiden Picos on one host used to enumerate as indistinguishable
+`Raspberry_Pi_Pico_<serial>` ports. You can now name each board and pick it by
+name.
+
+### Added
+- **Persistent settings store** (`src/board_config.c`, `include/board_config.h`) —
+  a versioned, CRC-32-checked record in the top flash sector
+  (`PICO_FLASH_SIZE_BYTES - 4K`). Survives reboot/power-cycle. Note: a BOOTSEL
+  UF2-drive reflash erases the whole device, so the record itself does NOT
+  survive one — but `make flash` now captures the alias before rebooting and
+  re-applies it after flashing (reconnecting to the same board by chip serial),
+  so the alias is preserved across a normal `make flash`. Only a hand-copied UF2
+  or a BOOTSEL-button flash needs a manual `SET NAME` afterward. This is the
+  long-standing `project_todo_settings_persistence` store; the alias below is its
+  first consumer. The record also reserves fields for the crowbar declaration and
+  the default glitch params — scaffolded but **not yet wired** to those subsystems.
+- **Custom USB descriptors** (`src/usb_descriptors.c`) replacing the SDK's
+  built-in `pico_stdio_usb` set (`PICO_STDIO_USB_USE_DEFAULT_DESCRIPTORS=0`).
+  Byte-identical to the SDK's — same VID/PID (`2e8a:0009`), CDC config and
+  reset-via-baud / picotool vendor reset interface — **except** the string
+  descriptors. The brand moves to `iManufacturer` (`Raiden Pico`) so `iProduct`
+  can be the bare alias (`Raiden Pico` when unset); `iSerialNumber` is still the
+  RP2350 chip unique ID. Net effect: udev `ID_VENDOR=Raiden_Pico`,
+  `ID_MODEL=<alias>`, so the by-id port is `usb-Raiden_Pico_<alias>_<serial>-if00`
+  (brand + name) and `lsusb` shows `Raiden Pico` on every board.
+- **`SET NAME <alias>` / `GET NAME`** — set/clear/show the per-board alias
+  (`A-Z a-z 0-9 . _ -`, max 31 chars; `-` clears). Takes effect on next
+  reboot/replug (USB descriptors are host-cached); blocked while `ARMED`.
+- **Host udev rule** (`udev/99-raiden-pico.rules`) — a single *static* rule
+  (`SYMLINK+="$env{ID_MODEL}"`, no helper script, since the alias is the product
+  string) that creates a bare `/dev/<alias>` symlink — open a bench target by
+  name (`/dev/bench-f4`) instead of by serial. See `udev/README.md`.
+- `STATUS` now prints `USB Alias`, `USB Mfr/Prod` and `USB Serial`.
+- `cmd_parts_t` gained `raw_parts[]` (original-case tokens) so case-sensitive
+  arguments like the alias survive the parser's uppercasing.
+
+### Notes
+- Default product string is now `Raiden Pico` (was the SDK's `Pico`) even with no
+  alias set — so a flashed board is already distinguishable from a stock Pico.
+- Tests: `tests/test_config_none.py::TestBoardIdentity` (happy + error paths);
+  verified on the bench against two Picos (v0.27 aliased vs. v0.25 plain).
+
 ## [0.26] — 2026-12-05 — RDP1 flash dump: flow control + stage-1 verification
 
 Improvements to the existing `TARGET GLITCH BYPASS` two-stage FPB flash dumper

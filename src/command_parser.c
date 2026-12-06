@@ -8,7 +8,9 @@
 #include "grbl.h"
 #include "swd.h"
 #include "jtag.h"
+#include "board_config.h"
 #include "pico/stdlib.h"
+#include "pico/unique_id.h"
 #include "hardware/watchdog.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
@@ -29,6 +31,7 @@
 // Command parsing buffer
 static char parse_buffer[MAX_CMD_LENGTH];
 static char *part_buffers[MAX_CMD_PARTS];
+static char *raw_part_buffers[MAX_CMD_PARTS];   // original-case copies
 
 // API mode state
 static bool api_mode = false;
@@ -70,10 +73,57 @@ static void send_multiline_response(const char* response) {
     }
 }
 
+// Single source of truth for the firmware version string (printed by the VERSION
+// command and by the boot banner in main.c). The version-bump discipline updates
+// the literal here.
+const char *command_parser_version(void) {
+    return "Raiden Pico Glitcher v0.28";
+}
+
+// Push the persisted board_config() record into the live subsystems (glitch
+// engine + crowbar bench declaration). Used at boot to seed from the store and
+// by CONFIG RESTORE to reload without a reboot. The alias is identity and only
+// takes USB effect at enumeration, so it is NOT applied live here.
+static void config_apply_to_live(const board_config_t *c) {
+    glitch_set_pause(c->glitch_pause);
+    glitch_set_width(c->glitch_width);
+    glitch_set_gap(c->glitch_gap);
+    glitch_set_vmin(c->glitch_vmin_mv);
+    glitch_set_count(c->glitch_count);
+    // on=true forces EXTERNAL power mode + idles the gate (safe crowbar bench);
+    // on=false is a no-op beyond clearing the flag, so a board with no saved
+    // crowbar keeps its default mode.
+    target_set_crowbar_flag((bool)c->crowbar_flagged,
+                            (bool)c->crowbar_active_high,
+                            (psu_source_t)c->crowbar_psu_source);
+}
+
+// Snapshot the live glitch + crowbar state into the board_config() cache. The
+// alias already lives in the cache (via SET NAME), so it is left untouched.
+// Follow with board_config_save() to persist.
+static void config_snapshot_live(board_config_t *c) {
+    glitch_config_t *g = glitch_get_config();
+    c->glitch_pause   = g->pause_cycles;
+    c->glitch_width   = g->width_cycles;
+    c->glitch_gap     = g->gap_cycles;
+    c->glitch_vmin_mv = g->vmin_mv;
+    c->glitch_count   = g->count;
+    c->crowbar_flagged     = target_crowbar_flagged() ? 1 : 0;
+    c->crowbar_psu_source  = (uint8_t)target_crowbar_psu_source();
+    c->crowbar_active_high = target_crowbar_gate_active_high() ? 1 : 0;
+}
+
+// Seed the live subsystems from the persisted store. Called once at boot, after
+// glitch_init()/target_init() (which set their own hard-coded defaults first).
+void command_parser_apply_saved_config(void) {
+    config_apply_to_live(board_config());
+}
+
 void command_parser_init(void) {
     // Allocate buffers for command parts (600 bytes to allow 256-byte hex payloads)
     for (int i = 0; i < MAX_CMD_PARTS; i++) {
         part_buffers[i] = malloc(600);
+        raw_part_buffers[i] = malloc(600);
     }
 }
 
@@ -92,6 +142,12 @@ bool command_parser_parse(const char *cmd, cmd_parts_t *parts) {
     // Tokenize by spaces
     char *token = strtok(parse_buffer, " \t");
     while (token != NULL && parts->count < MAX_CMD_PARTS) {
+        // Keep an original-case copy first (for case-sensitive arguments like
+        // the SET NAME alias), then uppercase the dispatch token.
+        strncpy(raw_part_buffers[parts->count], token, 599);
+        raw_part_buffers[parts->count][599] = '\0';
+        parts->raw_parts[parts->count] = raw_part_buffers[parts->count];
+
         // Convert to uppercase
         for (char *p = token; *p; p++) {
             *p = toupper(*p);
@@ -467,9 +523,9 @@ void command_parser_execute(cmd_parts_t *parts) {
         "SET", "GET", "TRIGGER", "PINS",
         "STATUS", "RESET", "CS", "TARGET", "ARM", "GLITCH",
         "HELP", "REBOOT", "DEBUG", "API", "ERROR", "SWD", "JTAG",
-        "TRACE", "VERSION", "CLOCK", "GRBL", "ADC", "PSU"
+        "TRACE", "VERSION", "CLOCK", "GRBL", "ADC", "PSU", "CONFIG"
     };
-    if (!match_and_replace(&parts->parts[0], primary_commands, 23, "command")) {
+    if (!match_and_replace(&parts->parts[0], primary_commands, 24, "command")) {
         goto api_response;
     }
 
@@ -527,6 +583,11 @@ void command_parser_execute(cmd_parts_t *parts) {
         } else if (strcmp(parts->parts[0], "TRACE") == 0 && parts->count >= 2) {
             const char *trace_subcmds[] = {"START", "RESET", "STATUS", "DUMP", "ARM", "RATE"};
             match_and_replace(&parts->parts[1], trace_subcmds, 6, NULL);
+        } else if (strcmp(parts->parts[0], "CONFIG") == 0) {
+            const char *config_subcmds[] = {"SAVE", "RESTORE", "WIPE", "WIPEALL"};
+            if (!match_and_replace(&parts->parts[1], config_subcmds, 4, "CONFIG sub-command")) {
+                goto api_response;
+            }
         }
     }
 
@@ -542,13 +603,13 @@ void command_parser_execute(cmd_parts_t *parts) {
             goto api_response;
         }
     } else if (strcmp(parts->parts[0], "SET") == 0 && parts->count >= 2) {
-        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN", "BREAKPOINT", "BP"};
-        if (!match_and_replace(&parts->parts[1], variables, 7, "variable name")) {
+        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN", "BREAKPOINT", "BP", "NAME"};
+        if (!match_and_replace(&parts->parts[1], variables, 8, "variable name")) {
             goto api_response;
         }
     } else if (strcmp(parts->parts[0], "GET") == 0 && parts->count == 2) {
-        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN"};
-        if (!match_and_replace(&parts->parts[1], variables, 5, "variable name")) {
+        const char *variables[] = {"PAUSE", "COUNT", "WIDTH", "GAP", "VMIN", "NAME"};
+        if (!match_and_replace(&parts->parts[1], variables, 6, "variable name")) {
             goto api_response;
         }
     }
@@ -588,6 +649,20 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("  STAT → STATUS       GL → GLITCH         P → PINS\r\n");
         uart_cli_send("  TARG B → TARGET BOOTLOADER\r\n");
         uart_cli_send("  SET P 1000 → SET PAUSE 1000             TRIG G R → TRIGGER GPIO RISING\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== Board Identity ==\r\n");
+        uart_cli_send("SET NAME <alias>          - Persist a per-board USB alias ('-' clears)\r\n");
+        uart_cli_send("                            Appears in iProduct + /dev/serial/by-id name;\r\n");
+        uart_cli_send("                            reboot to apply. Serial = chip unique ID.\r\n");
+        uart_cli_send("GET NAME                  - Show the current alias / USB product name\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== Persistent Config ==\r\n");
+        uart_cli_send("CONFIG                    - Dump live settings as a replayable recipe\r\n");
+        uart_cli_send("CONFIG SAVE               - Persist live settings as the power-on defaults\r\n");
+        uart_cli_send("CONFIG RESTORE            - Reload the saved settings (live, no reboot)\r\n");
+        uart_cli_send("CONFIG WIPE               - Reset to defaults, keep the board name\r\n");
+        uart_cli_send("CONFIG WIPEALL            - Reset to defaults AND clear the board name\r\n");
+        uart_cli_send("                            (alias + glitch params + crowbar; survives make flash)\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== Glitch Configuration ==\r\n");
         uart_cli_send("GET [PAUSE|WIDTH|GAP|COUNT|VMIN] - Get current glitch parameter(s)\r\n");
@@ -780,7 +855,91 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("\r\n");
 
     } else if (strcmp(parts->parts[0], "VERSION") == 0) {
-        uart_cli_send("Raiden Pico Glitcher v0.26\r\n");
+        uart_cli_printf("%s\r\n", command_parser_version());
+    } else if (strcmp(parts->parts[0], "CONFIG") == 0) {
+        // Persistent settings store: alias + default glitch params + crowbar
+        // bench declaration. Bare CONFIG dumps a REPLAYABLE recipe (the exact
+        // commands to recreate the current live settings — this is what
+        // scripts/flash.sh captures and replays across a reflash). SAVE snapshots
+        // live -> flash; RESTORE reloads saved -> live with no reboot; WIPE resets
+        // to defaults but keeps the board name; WIPEALL also clears the name.
+        if (parts->count == 1) {
+            glitch_config_t *cfg = glitch_get_config();
+            const char *a = board_config_alias();
+            uart_cli_send("# Raiden config (replayable — paste these back to restore)\r\n");
+            if (a[0]) {
+                uart_cli_printf("SET NAME %s\r\n", a);
+            } else {
+                uart_cli_send("# (alias unset)\r\n");
+            }
+            uart_cli_printf("SET PAUSE %u\r\n", cfg->pause_cycles);
+            uart_cli_printf("SET WIDTH %u\r\n", cfg->width_cycles);
+            uart_cli_printf("SET GAP %u\r\n", cfg->gap_cycles);
+            uart_cli_printf("SET VMIN %u\r\n", cfg->vmin_mv);
+            uart_cli_printf("SET COUNT %u\r\n", cfg->count);
+            if (target_crowbar_flagged()) {
+                uart_cli_printf("TARGET CROWBAR ON %s PSU %s\r\n",
+                                target_crowbar_gate_active_high() ? "AHIGH" : "ALOW",
+                                target_crowbar_psu_source() == PSU_SRC_LOCAL ? "LOCAL" : "EXT");
+            } else {
+                uart_cli_send("TARGET CROWBAR OFF\r\n");
+            }
+            // Is the live state already what a reboot would restore?
+            const board_config_t *s = board_config();
+            bool differs = cfg->pause_cycles != s->glitch_pause ||
+                           cfg->width_cycles != s->glitch_width ||
+                           cfg->gap_cycles   != s->glitch_gap ||
+                           cfg->vmin_mv      != s->glitch_vmin_mv ||
+                           cfg->count        != s->glitch_count ||
+                           (target_crowbar_flagged() ? 1 : 0) != s->crowbar_flagged ||
+                           (uint8_t)target_crowbar_psu_source() != s->crowbar_psu_source ||
+                           (target_crowbar_gate_active_high() ? 1 : 0) != s->crowbar_active_high;
+            uart_cli_printf("# saved: %s\r\n",
+                            differs ? "differs from live — CONFIG SAVE to persist"
+                                    : "matches live");
+        } else if (parts->count != 2) {
+            api_error("ERROR: Usage: CONFIG [SAVE|RESTORE|WIPE|WIPEALL]\r\n");
+            goto api_response;
+        } else if (strcmp(parts->parts[1], "SAVE") == 0) {
+            system_flags_t *nf = glitch_get_flags();
+            config_snapshot_live(board_config());
+            if (!board_config_save(nf->armed)) {
+                api_error("ERROR: Could not save config (DISARM first — flash write is blocked while ARMED)\r\n");
+                goto api_response;
+            }
+            uart_cli_send("OK: config saved — these settings are now the power-on defaults\r\n");
+        } else if (strcmp(parts->parts[1], "RESTORE") == 0) {
+            config_apply_to_live(board_config());
+            uart_cli_send("OK: config restored from the saved record (live now, no reboot)\r\n");
+        } else if (strcmp(parts->parts[1], "WIPE") == 0) {
+            // Reset glitch + crowbar to factory defaults but KEEP the board name.
+            system_flags_t *nf = glitch_get_flags();
+            char keep[BOARD_ALIAS_MAXLEN + 1];
+            strncpy(keep, board_config_alias(), BOARD_ALIAS_MAXLEN);
+            keep[BOARD_ALIAS_MAXLEN] = '\0';
+            board_config_defaults(board_config());
+            board_config_set_alias(keep);
+            config_apply_to_live(board_config());
+            if (!board_config_save(nf->armed)) {
+                api_error("ERROR: Could not save config (DISARM first — flash write is blocked while ARMED)\r\n");
+                goto api_response;
+            }
+            uart_cli_printf("OK: config wiped to defaults (name '%s' kept)\r\n",
+                            keep[0] ? keep : "(unset)");
+        } else if (strcmp(parts->parts[1], "WIPEALL") == 0) {
+            // Nuclear: factory defaults INCLUDING the board name.
+            system_flags_t *nf = glitch_get_flags();
+            board_config_defaults(board_config());
+            config_apply_to_live(board_config());
+            if (!board_config_save(nf->armed)) {
+                api_error("ERROR: Could not save config (DISARM first — flash write is blocked while ARMED)\r\n");
+                goto api_response;
+            }
+            uart_cli_send("OK: all config wiped to factory defaults (name cleared) — reboot to apply the USB name change\r\n");
+        } else {
+            // match_and_replace() already rejects unknowns, but keep this explicit.
+            api_error_printf("ERROR: Unknown CONFIG sub-command '%s'\r\n", parts->parts[1]);
+        }
     } else if (strcmp(parts->parts[0], "STATUS") == 0) {
         glitch_config_t *cfg = glitch_get_config();
         system_flags_t *flags = glitch_get_flags();
@@ -827,6 +986,14 @@ void command_parser_execute(cmd_parts_t *parts) {
         }
         uart_cli_printf("Chip ID:      0x%08x\r\n", chip_id);
         uart_cli_printf("Revision:     0x%08x\r\n", revision);
+        {
+            char usb_serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
+            pico_get_unique_board_id_string(usb_serial, sizeof(usb_serial));
+            const char *a = board_config_alias();
+            uart_cli_printf("USB Alias:    %s\r\n", a[0] ? a : "(unset)");
+            uart_cli_printf("USB Mfr/Prod: Raiden Pico / %s\r\n", a[0] ? a : "unnamed");
+            uart_cli_printf("USB Serial:   %s\r\n", usb_serial);
+        }
         uart_cli_printf("API Mode:     %s\r\n", api_mode ? "ON" : "OFF");
         uart_cli_send("\r\n");
 
@@ -1022,10 +1189,44 @@ void command_parser_execute(cmd_parts_t *parts) {
                 uart_cli_send("       SET BREAKPOINT LIST\r\n");
                 uart_cli_send("       SET BREAKPOINT CLEAR [slot|ALL]\r\n");
             }
+        } else if (strcmp(parts->parts[1], "NAME") == 0) {
+            // SET NAME <alias> — persist the per-board USB alias (iProduct).
+            // SET NAME - (a lone dash) clears it. Takes effect on next
+            // reboot/replug: USB descriptors are read once at enumeration and
+            // cached by the host.
+            if (parts->count != 3) {
+                api_error_printf("ERROR: Usage: SET NAME <alias>  (A-Z a-z 0-9 . _ - ; max %d chars; '-' clears)\r\n",
+                                 BOARD_ALIAS_MAXLEN);
+                goto api_response;
+            }
+            // Alias is case-sensitive — use the original-case token, not the
+            // uppercased dispatch copy.
+            const char *want = parts->raw_parts[2];
+            bool clearing = (strcmp(want, "-") == 0);
+            if (clearing) want = "";
+            if (!board_config_set_alias(want)) {
+                api_error_printf("ERROR: Invalid alias '%s' (allowed: A-Z a-z 0-9 . _ - ; max %d chars)\r\n",
+                                 parts->raw_parts[2], BOARD_ALIAS_MAXLEN);
+                goto api_response;
+            }
+            system_flags_t *nf = glitch_get_flags();
+            if (!board_config_save(nf->armed)) {
+                api_error("ERROR: Could not save alias (DISARM first — flash write is blocked while ARMED)\r\n");
+                goto api_response;
+            }
+            const char *now = board_config_alias();
+            if (now[0]) {
+                uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: Raiden Pico / %s)\r\n", now, now);
+                uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_<serial>-if00\r\n", now);
+                uart_cli_printf("     With the udev rule installed, also: /dev/%s\r\n", now);
+            } else {
+                uart_cli_send("OK: alias cleared — reboot to apply (USB: Raiden Pico, unnamed)\r\n");
+            }
         } else if (parts->count != 3) {
             uart_cli_send("ERROR: Usage: SET <PAUSE|WIDTH|GAP|COUNT|VMIN> <value>\r\n");
             uart_cli_send("       PAUSE/WIDTH/GAP value is system clock cycles (150MHz = 6.67ns per cycle)\r\n");
             uart_cli_send("       VMIN value is millivolts (0 = disabled)\r\n");
+            uart_cli_send("       SET NAME <alias> sets the per-board USB alias (see HELP)\r\n");
             goto api_response;
         } else {
             uint32_t value;
@@ -1099,7 +1300,7 @@ void command_parser_execute(cmd_parts_t *parts) {
                             cfg->vmin_mv == 0 ? "disabled" : "ADC-gated CPU drop");
             uart_cli_printf("COUNT: %u\r\n", cfg->count);
         } else if (parts->count != 2) {
-            uart_cli_send("ERROR: Usage: GET <PAUSE|WIDTH|GAP|COUNT|VMIN>\r\n");
+            uart_cli_send("ERROR: Usage: GET <PAUSE|WIDTH|GAP|COUNT|VMIN|NAME>\r\n");
             goto api_response;
         } else {
             if (strcmp(parts->parts[1], "PAUSE") == 0) {
@@ -1116,8 +1317,15 @@ void command_parser_execute(cmd_parts_t *parts) {
                 }
             } else if (strcmp(parts->parts[1], "COUNT") == 0) {
                 uart_cli_printf("%u\r\n", cfg->count);
+            } else if (strcmp(parts->parts[1], "NAME") == 0) {
+                const char *a = board_config_alias();
+                if (a[0]) {
+                    uart_cli_printf("%s  (USB: Raiden Pico / %s)\r\n", a, a);
+                } else {
+                    uart_cli_send("(unset)  (USB: Raiden Pico)\r\n");
+                }
             } else {
-                api_error_printf("ERROR: Unknown variable '%s' (use PAUSE/WIDTH/GAP/COUNT/VMIN)\r\n", parts->parts[1]);
+                api_error_printf("ERROR: Unknown variable '%s' (use PAUSE/WIDTH/GAP/COUNT/VMIN/NAME)\r\n", parts->parts[1]);
             }
         }
 

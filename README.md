@@ -148,6 +148,85 @@ All commands support non-ambiguous shortcuts (e.g., `STAT` for `STATUS`, `GL` fo
 - When enabled, displays all data received from target UART in real-time
 - Useful for monitoring target behavior during glitching
 
+#### Board Identity
+
+Each board already enumerates with a **unique USB serial number** (the RP2350
+chip unique ID), so `/dev/serial/by-id/` is stable per board. On top of that you
+can give a board a **human alias** that appears in its USB product name — handy
+when several bench targets are plugged in at once and you want to pick one by
+name rather than by hex serial.
+
+**`SET NAME <alias>`** - Persist a per-board USB alias
+- Stored in the top flash sector; survives reboot/power-cycle. A BOOTSEL UF2
+  flash erases the whole device, but **`make flash` preserves it** — it captures
+  the board's config (name + glitch defaults + crowbar declaration) before
+  rebooting and replays it afterward (reconnecting to the same board by chip
+  serial). Only a hand-copied UF2 / BOOTSEL-button flash needs a manual re-set.
+  See [Persistent Config](#persistent-config) below.
+- Allowed characters: `A-Z a-z 0-9 . _ -`, max 31 chars. Anything else is an ERROR.
+- `SET NAME -` (a lone dash) clears the alias.
+- **Takes effect on the next reboot/replug** — USB descriptors are read once at
+  enumeration and cached by the host. The reply says so.
+- The board advertises USB manufacturer `Raiden Pico` and product `<alias>`, so
+  after reboot the stable by-id port carries both:
+  `/dev/serial/by-id/usb-Raiden_Pico_<alias>_<serial>-if00`, and `lsusb` shows
+  the `Raiden Pico` manufacturer on every board (aliased or not — unaliased, the
+  product is also `Raiden Pico`).
+- **For a bare `/dev/<alias>` symlink** (e.g. `/dev/bench-f4`), install the host
+  udev rule — see [udev/README.md](udev/README.md). It's a single static rule
+  (the alias *is* the product string), so each board appears at `/dev/<its-alias>`
+  and you open a target by name, no serial lookup.
+- Blocked while `ARMED` (flash erase must not race the glitch engine) — disarm first.
+
+**`GET NAME`** - Show the current alias and USB product name (unset → `Raiden Pico`).
+
+`STATUS` also prints `USB Alias`, `USB Product` and `USB Serial`.
+
+#### Persistent Config
+
+The same top-sector store that holds the alias also holds the **default glitch
+parameters** (`PAUSE/WIDTH/GAP/VMIN/COUNT`) and the **crowbar bench declaration**
+(`TARGET CROWBAR …`). On boot the live subsystems are seeded from this store, so
+a board powers up with your saved settings instead of the hard-coded defaults.
+
+**`CONFIG`** - Dump the current *live* settings as a **replayable recipe** — the
+exact commands to recreate them (this is what `make flash` captures and replays):
+
+```
+> CONFIG
+# Raiden config (replayable — paste these back to restore)
+SET NAME bench-f4
+SET PAUSE 0
+SET WIDTH 100
+SET GAP 100
+SET VMIN 0
+SET COUNT 1
+TARGET CROWBAR OFF
+# saved: matches live
+```
+
+The `# saved:` footer says whether the live settings match what a reboot would
+restore (i.e. whether you have unsaved changes).
+
+**`CONFIG SAVE`** - Snapshot the current live settings to flash as the power-on
+defaults. Blocked while `ARMED` (flash erase must not race the glitch engine).
+
+**`CONFIG RESTORE`** - Reload the saved settings into the live subsystems
+immediately — no reboot. Use to discard unsaved live changes.
+
+**`CONFIG WIPE`** - Reset the glitch defaults + crowbar declaration to factory
+defaults but **keep the board name**.
+
+**`CONFIG WIPEALL`** - Factory reset **including** the board name (reboot to apply
+the USB name change).
+
+Any unrecognized sub-command, or a trailing junk argument, is an explicit `ERROR`.
+
+> **Across `make flash`:** `make flash` reads `CONFIG` before rebooting the board,
+> flashes, reconnects to the same board by chip serial, replays the captured
+> `SET`/`TARGET CROWBAR` commands, then `CONFIG SAVE`. So a normal `make flash`
+> preserves your whole config; only a hand-copied UF2 does not.
+
 #### Glitch Configuration
 
 **`SET [PAUSE|WIDTH|GAP|COUNT] [<cycles>]`** - Set/show glitch parameters

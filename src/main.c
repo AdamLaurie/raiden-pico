@@ -4,6 +4,9 @@
 #include "command_parser.h"
 #include "glitch.h"
 #include "config.h"
+#include "board_config.h"
+#include "command_parser.h"
+#include "pico/unique_id.h"
 #include <stdio.h>
 
 // Forward declarations for UART modules
@@ -32,37 +35,31 @@ static inline void status_led_set(bool on) { (void)on; }
 #endif
 
 int main() {
+    // Load persistent settings FIRST — before USB comes up. The USB product
+    // string (iProduct) is built from the stored alias during stdio_init_all(),
+    // and glitch_init()/target_init() below seed their state from this store.
+    board_config_init();
+
     // Initialize standard I/O
     stdio_init_all();
 
     // Small delay for USB serial to stabilize
     sleep_ms(2000);
 
-    // Send early test message
-    printf("Raiden Pico starting...\n");
-
     // Initialize LED (board-aware; no-op on Pico 2 W)
     status_led_init();
 
-    printf("LED initialized\n");
-
-    // Initialize subsystems one by one with debug output
-    printf("Initializing command parser...\n");
+    // Initialize subsystems (quiet — the compact banner below is the only output)
     command_parser_init();
-
-    printf("Initializing UART CLI...\n");
     uart_cli_init();
-
-    printf("Initializing glitch...\n");
     glitch_init();
-
-    printf("Initializing ChipShouter UART...\n");
     chipshot_uart_init();
-
-    printf("Initializing target subsystem...\n");
     target_init();
 
-    printf("All systems initialized!\n");
+    // Seed the live glitch + crowbar state from the persistent store. glitch_init()
+    // and target_init() above installed hard-coded defaults; this overrides them
+    // with any saved CONFIG (a fresh board's store == those defaults, so no-op).
+    command_parser_apply_saved_config();
 
     // Blink LED to indicate ready
     for (int i = 0; i < 3; i++) {
@@ -72,17 +69,21 @@ int main() {
         sleep_ms(100);
     }
 
-    printf("Ready!\n");
-    printf("\n");
-    printf("========================================\n");
-    printf("       GPIO TRIGGER CONFIGURATION      \n");
-    printf("========================================\n");
-    printf("For GPIO trigger on GP3 (from GP15 RESET):\n");
-    printf("  Use DIRECT connection (no resistor)\n");
-    printf("  GP3 is input - safe for direct wire\n");
-    printf("  Resistor degrades edge detection!\n");
-    printf("========================================\n");
-    printf("\n");
+    // Compact boot banner: version + a reduced status (which board is this, and
+    // the current glitch config). Keeps multi-bench sessions legible.
+    {
+        char serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
+        pico_get_unique_board_id_string(serial, sizeof(serial));
+        const char *alias = board_config_alias();
+        glitch_config_t *gc = glitch_get_config();
+        printf("\n%s\n", command_parser_version());
+        printf("Board:  %s  [%s]\n", alias[0] ? alias : "(unnamed)", serial);
+        printf("Glitch: PAUSE=%u WIDTH=%u GAP=%u COUNT=%u VMIN=%umV\n",
+               gc->pause_cycles, gc->width_cycles, gc->gap_cycles, gc->count, gc->vmin_mv);
+        printf("Ready - type HELP\n\n");
+        printf("> ");
+        fflush(stdout);
+    }
 
     // Main loop
     while (true) {

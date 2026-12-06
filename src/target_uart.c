@@ -392,10 +392,16 @@ void target_uart_irq_handler(void) {
     }
 }
 
+// When true, target_reset_config() stays silent (used for the boot-time default
+// config so it doesn't spam the startup banner).
+static bool reset_config_quiet = false;
+
 void target_init(void) {
     // Initialize reset pin with defaults on startup
     // This ensures TARGET RESET works without explicit configuration
+    reset_config_quiet = true;
     target_reset_config(reset_pin, reset_period_ms, reset_active_high);
+    reset_config_quiet = false;
 
     // Initialize power pins - ganged for higher current. Boot default is OFF
     // (de-energized) for both power modes: the boot mode is INTERNAL and the
@@ -1531,8 +1537,9 @@ void target_reset_config(uint8_t pin, uint32_t period_ms, bool active_high) {
         reset_pin_initialized = true;
     }
 
-    // Only print message if configuration actually changed
-    if (config_changed) {
+    // Only print message if configuration actually changed (and not during the
+    // quiet boot-time default config).
+    if (config_changed && !reset_config_quiet) {
         uart_cli_printf("OK: Reset configured on pin %u, period %u ms, active %s\r\n",
                         pin, period_ms, active_high ? "HIGH" : "LOW");
     }
