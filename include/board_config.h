@@ -79,6 +79,12 @@ void board_config_defaults(board_config_t *cfg);
 // Convenience: the current alias ("" when unset).
 const char *board_config_alias(void);
 
+// The board's USB serial: the chip unique ID as an uppercase hex string, e.g.
+// "43D483AE8EAE471A". This is exactly the SERIAL half of the by-id port name
+// (usb-Raiden_Pico_<alias>_<serial>-if00) and the iSerial descriptor. Returns a
+// pointer to a cached static (filled lazily on first call); never NULL.
+const char *board_config_serial(void);
+
 // Validate and set the alias in the RAM cache (does NOT persist — follow with
 // board_config_save()). Returns false and leaves the cache untouched if `s` is
 // longer than BOARD_ALIAS_MAXLEN or contains any byte outside [A-Za-z0-9._-].

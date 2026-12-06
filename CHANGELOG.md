@@ -1,3 +1,19 @@
+## [0.29] — 2026-12-06 — Shared board-serial helper; SET NAME shows the real by-id path
+
+### Fixed
+- The `SET NAME` confirmation printed a literal `<serial>` placeholder in its
+  `by-id:` line instead of the board's actual chip serial, so the path it showed
+  could not be copy-pasted. It now prints the real 16-hex serial, e.g.
+  `/dev/serial/by-id/usb-Raiden_Pico_<alias>_43D483AE8EAE471A-if00`.
+
+### Changed
+- Added `board_config_serial()` — one shared accessor for the chip unique ID as
+  an uppercase hex string. It is now the **single** caller of
+  `pico_get_unique_board_id_string` in the firmware; the boot banner, `STATUS`
+  (`USB Serial`), the `SET NAME` by-id line and the USB iSerial descriptor all
+  read from it, so they can never disagree. Covered by
+  `tests/test_config_none.py::TestBoardIdentity::test_set_name_reports_real_serial`.
+
 ## [0.28] — 2026-12-06 — Full persistent config (CONFIG) + preserved across make flash
 
 The settings store added in 0.27 held only the alias; its reserved glitch-default

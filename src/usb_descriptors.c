@@ -166,9 +166,12 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, __unused uint16_t langid
 #endif
     static uint16_t desc_str[USBD_DESC_STR_MAX];
 
-    // Assign the SN using the unique flash id
+    // Assign the SN from the shared board serial (board_config_serial) so the
+    // iSerial descriptor, the by-id port and the CLI all agree. The descriptor
+    // table holds a compile-time pointer to usbd_serial_str, so copy into it
+    // once rather than re-deriving the chip id here.
     if (!usbd_serial_str[0]) {
-        pico_get_unique_board_id_string(usbd_serial_str, sizeof(usbd_serial_str));
+        snprintf(usbd_serial_str, sizeof(usbd_serial_str), "%s", board_config_serial());
     }
 
     // Build the product string once from the persistent alias: the bare alias

@@ -6,7 +6,6 @@
 #include "config.h"
 #include "board_config.h"
 #include "command_parser.h"
-#include "pico/unique_id.h"
 #include <stdio.h>
 
 // Forward declarations for UART modules
@@ -72,8 +71,7 @@ int main() {
     // Compact boot banner: version + a reduced status (which board is this, and
     // the current glitch config). Keeps multi-bench sessions legible.
     {
-        char serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
-        pico_get_unique_board_id_string(serial, sizeof(serial));
+        const char *serial = board_config_serial();
         const char *alias = board_config_alias();
         glitch_config_t *gc = glitch_get_config();
         printf("\n%s\n", command_parser_version());

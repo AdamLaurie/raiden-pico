@@ -10,7 +10,6 @@
 #include "jtag.h"
 #include "board_config.h"
 #include "pico/stdlib.h"
-#include "pico/unique_id.h"
 #include "hardware/watchdog.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
@@ -77,7 +76,7 @@ static void send_multiline_response(const char* response) {
 // command and by the boot banner in main.c). The version-bump discipline updates
 // the literal here.
 const char *command_parser_version(void) {
-    return "Raiden Pico Glitcher v0.28";
+    return "Raiden Pico Glitcher v0.29";
 }
 
 // Push the persisted board_config() record into the live subsystems (glitch
@@ -987,8 +986,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_printf("Chip ID:      0x%08x\r\n", chip_id);
         uart_cli_printf("Revision:     0x%08x\r\n", revision);
         {
-            char usb_serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
-            pico_get_unique_board_id_string(usb_serial, sizeof(usb_serial));
+            const char *usb_serial = board_config_serial();
             const char *a = board_config_alias();
             uart_cli_printf("USB Alias:    %s\r\n", a[0] ? a : "(unset)");
             uart_cli_printf("USB Mfr/Prod: Raiden Pico / %s\r\n", a[0] ? a : "unnamed");
@@ -1217,7 +1215,7 @@ void command_parser_execute(cmd_parts_t *parts) {
             const char *now = board_config_alias();
             if (now[0]) {
                 uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: Raiden Pico / %s)\r\n", now, now);
-                uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_<serial>-if00\r\n", now);
+                uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_%s-if00\r\n", now, board_config_serial());
                 uart_cli_printf("     With the udev rule installed, also: /dev/%s\r\n", now);
             } else {
                 uart_cli_send("OK: alias cleared — reboot to apply (USB: Raiden Pico, unnamed)\r\n");

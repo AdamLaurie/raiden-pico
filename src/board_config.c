@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "pico/stdlib.h"
+#include "pico/unique_id.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 
@@ -132,6 +133,17 @@ bool board_config_save(bool armed) {
 
 const char *board_config_alias(void) {
     return g_cache.alias;
+}
+
+const char *board_config_serial(void) {
+    // The chip unique ID is immutable, so derive the hex string once and cache
+    // it. Same representation pico_get_unique_board_id_string gives the USB
+    // iSerial descriptor, so this matches the by-id port verbatim.
+    static char serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
+    if (!serial[0]) {
+        pico_get_unique_board_id_string(serial, sizeof(serial));
+    }
+    return serial;
 }
 
 static bool alias_char_ok(char c) {

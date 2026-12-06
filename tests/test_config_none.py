@@ -1102,6 +1102,32 @@ class TestBoardIdentity:
         assert "USB Serial" in r              # the unique chip-ID serial line
         assert "USB Mfr/Prod" in r
 
+    def test_set_name_reports_real_serial(self, raiden):
+        # The SET NAME confirmation prints the board's actual by-id path with the
+        # real 16-hex chip serial filled in — NOT a literal "<serial>" placeholder
+        # (regression: that half of the line was once hardcoded text). And the
+        # serial it shows is the one shared source (board_config_serial), so it
+        # equals STATUS's "USB Serial" and the USB iSerial descriptor / by-id port.
+        before = raiden.cmd("GET NAME")
+        prev = None
+        for ln in before.splitlines():
+            t = ln.strip()
+            if t and not t.startswith("GET") and not t.startswith(">"):
+                if "unset" not in t.lower():
+                    prev = t.split()[0]
+                break
+        try:
+            r = raiden.cmd("SET NAME serialchk")
+            assert "<serial>" not in r         # placeholder must be substituted
+            m = re.search(r"usb-Raiden_Pico_serialchk_([0-9A-Fa-f]{16})-if00", r)
+            assert m, f"no real by-id serial in SET NAME output: {r!r}"
+            serial = m.group(1)
+            st = raiden.cmd("STATUS", wait=2)
+            sm = re.search(r"USB Serial:\s*([0-9A-Fa-f]{16})", st)
+            assert sm and sm.group(1) == serial  # one shared serial, not two sources
+        finally:
+            raiden.cmd(f"SET NAME {prev}" if prev else "SET NAME -")
+
     def test_set_name_missing_arg_errors(self, raiden):
         r = raiden.cmd("SET NAME")
         assert "ERROR" in r and "Usage" in r
