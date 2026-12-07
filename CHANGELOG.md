@@ -1,3 +1,28 @@
+## [0.30] — 2026-12-07 — Alphabetical HELP; doc/code sync fixes
+
+### Changed
+- **`HELP` is now alphabetical**: sections are ordered A→Z by title, commands are
+  ordered A→Z within each section, and sub-commands are ordered A→Z within each
+  command. (Functional section grouping is kept — the titles carry wiring context.)
+- **New `== Experimental ==` section** in `HELP` (and a matching *Experimental*
+  section in the README) collects the research / proof-of-concept commands that
+  were previously undocumented in `HELP`: `TARGET GLITCH SHADOWSCAN`, `LPCBYPASS`,
+  `ETSRECON`, `ROMFPB`, `ROMFPBCTL`, `ROMGADGET`, and `SWD LEAKPROBE`. The README's
+  `ROMFPB`/`ROMFPBCTL`/`ROMGADGET` entries moved here from Target Control.
+
+### Added (docs match code)
+- The stable diagnostics that were missing from `HELP`/README are now listed in
+  their normal sections: `SWD BPTEST`, `SWD SNAPSHOT`, and `JTAG TEST` (the GRBL
+  loopback/FIFO diagnostics were already listed).
+
+### Fixed (docs match code)
+- README glitch-command signatures corrected to match the parser:
+  - `TARGET GLITCH TEST` default is **10** attempts, not 1.
+  - `TARGET GLITCH PAYLOAD [voltage] [attempts]` — voltage is optional (default 1.8 V).
+  - `TARGET GLITCH BYPASS … [dump_bytes] …` — the 2nd arg is dump bytes (was mislabelled `count`).
+  - `TARGET GLITCH SHADOWBYPASS … [off_lo_us] [off_hi_us]` — documents the two
+    trailing dip-offset-sweep args the parser accepts.
+
 ## [0.29] — 2026-12-06 — Shared board-serial helper; SET NAME shows the real by-id path
 
 ### Fixed

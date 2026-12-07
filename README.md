@@ -692,14 +692,15 @@ wired to GP12, so the firmware keeps the bench safe.
 
 **`TARGET GLITCH TEST <voltage> [count]`** - Power glitch attack
 - Glitch target power to specified voltage threshold
-- Default: 1 attempt
+- Default: 10 attempts (`count` clamped 1–1000)
 
-**`TARGET GLITCH PAYLOAD <voltage> [attempts]`** - Glitch with bootloader re-entry
+**`TARGET GLITCH PAYLOAD [voltage] [attempts]`** - Glitch with bootloader re-entry
 - Power glitch then re-enter bootloader to check for ISP code readout bypass
+- Both args optional: `voltage` defaults 1.8 V, `attempts` defaults 20 (clamped 1–100)
 
-**`TARGET GLITCH BYPASS [attempts] [count] [voltage_mv]`** - RDP1 flash dump via FPB redirect [STM32F1/F4]
+**`TARGET GLITCH BYPASS [attempts] [dump_bytes] [voltage_mv]`** - RDP1 flash dump via FPB redirect [STM32F1/F4]
 - Two-stage attack: POR glitch → FPB redirect → UART flash dump at 115200 baud
-- Default: 20 attempts, `count` = bytes to dump (0 = full flash size)
+- Default: 20 attempts (clamped 1–100), `dump_bytes` = bytes to dump (0 = full flash size)
 - **Flow-controlled full dump:** stage 2 sends `RDP1` + CPUID once, then streams
   the flash one 16-byte chunk per host ACK — the payload blocks between chunks, so
   the host never overruns the FIFO and the complete dump comes out clean (no dropped
@@ -711,20 +712,14 @@ wired to GP12, so the firmware keeps the bench safe.
   re-apply it every run without re-sweeping. Omit (or 0) to auto-sweep as before.
 - See [STM32F1 RDP1 Bypass Workflow](#4-stm32f1-rdp1-bypass) below
 
-**`TARGET GLITCH SHADOWBYPASS [attempts] [count] [voltage_mv]`** - RDP1 shadow-load glitch + FPB dump [STM32]
+**`TARGET GLITCH SHADOWBYPASS [attempts] [dump_bytes] [voltage_mv] [off_lo_us] [off_hi_us]`** - RDP1 shadow-load glitch + FPB dump [STM32]
 - Brownout→POR then a timed dip during recovery to corrupt the RDP option-byte
   shadow load; sweeps dip offset × dwell.
+- Defaults: 2000 attempts, `dump_bytes` 64; `off_lo_us`/`off_hi_us` bound the dip-offset
+  sweep (0/0 = full 5–1500 µs sweep).
 - `voltage_mv` (0–3300): ADC-gates the recovery dip to that depth (drop rail, poll
   ADC0/GP26 until ≤ threshold, then dwell) instead of the legacy uncontrolled
   fixed-time low pull. Get the value from `TARGET GLITCH SWEEP`.
-
-**`TARGET GLITCH ROMFPB`** / **`ROMFPBCTL`** - FPB-patch boot ROM RDP check, then exercise gated I2C bootloader commands [STM32F401]
-- Research commands (concluded): bench result = FPB regs are wiped by BOR, so the patch cannot survive debugger detach; control proves halting the bootloader kills its I2C.
-
-**`TARGET GLITCH ROMGADGET [variant | 0xADDR]`** - SRAM-boot stage2 -> boot-ROM gadget -> SWD recovery [STM32F401]
-- Research command: uploads stage2 over SWD, brownout-dips (debug domain dies, SRAM survives), stage2 runs debugger-free and tries to read flash via boot-ROM code paths; SWD re-attach recovers markers/registers.
-- `variant`: 0=control (ROM loop, SRAM source) 1=flash-plain 2=flash+KEYR-unlock 3=FPB reader-trick 4=fetch-probe 5=data-read. `0xADDR` = run the fetch-probe at that ROM address.
-- Unknown variant/address prints `ERROR`. Bench result (RDP1 mule): all ROM/flash fetches and data reads bus-fault from SRAM boot — gadget premise dead; not yet RDP0-controlled.
 
 **`TARGET GLITCH I2CGATE [attempts] [mv]`** - Brownout-dip the boot-ROM RDP check during the I2C command stretch [STM32F401]
 - Sends the 0x11 Read command frame with an ADC-gated rail dip fired in one of three rotating windows (after cmd byte / before ~cmd / post-STOP), then polls the verdict and completes a full 16-byte read on ACK.
@@ -746,6 +741,37 @@ wired to GP12, so the firmware keeps the bench safe.
 
 **`TARGET TIMEOUT [<ms>]`** - Get/set transparent bridge timeout
 - Default: 50ms
+
+#### Experimental (research — incomplete / unstable)
+
+Investigation and proof-of-concept commands kept out of the main command list
+(and out of the in-firmware `HELP`). They may change, fail, or be removed;
+several are concluded research retained for reproducibility. Treat their output
+as experimental.
+
+**`TARGET GLITCH SHADOWSCAN [attempts]`** - Fast POR+dip timing pre-screen [STM32F4]
+- Glitches POR + a voltage dip, then SWD-reads `FLASH_OPTCR` and logs any change from baseline (watching the RDP byte for `0xAA`).
+- `attempts` default 5000 (clamped 1–500000).
+
+**`TARGET GLITCH LPCBYPASS [count]`** - ADC-gated voltage glitch vs CRP-locked LPC [LPC]
+- Glitch depth = `SET VMIN` (mV), dwell = `SET WIDTH` (cycles), both read from the glitch config.
+- `count` default 1 (clamped 1–10000). Has guardrails added after a v1 bricked a Pico.
+
+**`TARGET GLITCH ETSRECON [phases] [reps]`** - Equivalent-time power recon [STM32F401]
+- Reconstructs a sub-ADC-sample power trace of the boot-ROM RDP-check window from many deterministic I2C repeats, to locate the RDP check in time. Fires no glitch.
+- `phases` default 80 (1–400), `reps` default 300 (1–5000).
+
+**`TARGET GLITCH ROMFPB`** / **`ROMFPBCTL`** - FPB-patch boot ROM RDP check, then exercise gated I2C bootloader commands [STM32F401]
+- Research commands (concluded): bench result = FPB regs are wiped by BOR, so the patch cannot survive debugger detach; control proves halting the bootloader kills its I2C.
+
+**`TARGET GLITCH ROMGADGET [variant | 0xADDR]`** - SRAM-boot stage2 -> boot-ROM gadget -> SWD recovery [STM32F401]
+- Research command: uploads stage2 over SWD, brownout-dips (debug domain dies, SRAM survives), stage2 runs debugger-free and tries to read flash via boot-ROM code paths; SWD re-attach recovers markers/registers.
+- `variant`: 0=control (ROM loop, SRAM source) 1=flash-plain 2=flash+KEYR-unlock 3=FPB reader-trick 4=fetch-probe 5=data-read. `0xADDR` = run the fetch-probe at that ROM address.
+- Unknown variant/address prints `ERROR`. Bench result (RDP1 mule): all ROM/flash fetches and data reads bus-fault from SRAM boot — gadget premise dead; not yet RDP0-controlled.
+
+**`SWD LEAKPROBE <addr>`** - Flash-read-leak probe [STM32]
+- MEM-AP read of a (possibly RDP-blocked) address, capturing the raw data phase + RDBUFF + sticky-error state atomically (no `swd_clear_errors()` in between); baselines with a known SRAM read first so a leak is distinguishable from stale pipeline data.
+- `addr` required; missing/invalid prints `ERROR: Usage: SWD LEAKPROBE <addr>`. See `RDP1_DEBUG_MATRIX.md`.
 
 #### ChipSHOUTER Control
 
@@ -885,6 +911,13 @@ Bit-banged SWD (Serial Wire Debug) for ARM Cortex-M targets. Supports connecting
 - All writes read back and verify
 - Flash addresses auto-detected — requires ERASE keyword to confirm page erase
 
+**`SWD SNAPSHOT [sram_addr] [sram_len]`** - Diffable state capture
+- Captures core regs + SCB fault status + key peripherals + an SRAM window; fault-tolerant (a blocked address prints FAULT and recovers the DP), so it reads identically at RDP0 and RDP1.
+- Defaults: `sram_addr` 0x20000000, `sram_len` 256 (clamped to 4096). See `RDP1_DEBUG_MATRIX.md`.
+
+**`SWD BPTEST`** - FPB breakpoint self-test
+- Connects + halts (no reset, so IWDG doesn't interfere), freezes watchdogs, then tests the software BKPT instruction, a DWT PC-match hardware breakpoint, and boot-ROM equivalent timing via the ADC shunt.
+
 #### JTAG Debug Interface
 
 Bit-banged JTAG for scanning and identifying devices. Shares clock and data pins with SWD (active one at a time).
@@ -903,6 +936,9 @@ Bit-banged JTAG for scanning and identifying devices. Shares clock and data pins
 
 **`JTAG DR <value> [bits]`** - Shift data register
 - Default: 32 bits
+
+**`JTAG TEST`** - Diagnostic self-test
+- Prints the JTAG pin map (TRST=GP15, TCK=17, TMS=18, TDI=19, TDO=20, RTCK=21), adaptive-clocking (RTCK) availability, and current TDO/RTCK states, then exercises a 4-bit IR shift (IDCODE) and a 32-bit DR shift.
 
 ##### ADIv6 JTAG-DP (ARM ADIv6 / DPv3 debug ports)
 
