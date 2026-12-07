@@ -25,11 +25,6 @@ if [ ! -f "$UF2_FILE" ]; then
     exit 1
 fi
 
-# Which CLI port to reboot into the bootloader. Override with RAIDEN_FLASH_PORT
-# when a second Raiden is connected and ttyACM0 is NOT the one you want to flash
-# (e.g. RAIDEN_FLASH_PORT=/dev/ttyACM1). Defaults to ttyACM0.
-FLASH_PORT="${RAIDEN_FLASH_PORT:-/dev/ttyACM0}"
-
 # If an RP2350 BOOTSEL mount is already present, the target board is already in
 # the bootloader — skip the reboot entirely. This makes "reboot the target board
 # yourself, then flash" safe even with other Raiden boards attached: we never
@@ -41,6 +36,48 @@ for candidate in "${CANDIDATE_MOUNTS[@]}"; do
         break
     fi
 done
+
+# Which Raiden to reboot into the bootloader — RESOLVED from the live by-id links,
+# never a hardcoded ttyACM. RAIDEN_FLASH_PORT may be a device path (/dev/ttyACM*),
+# a board alias, or a 16-hex chip serial; unset, we auto-detect the single
+# connected Raiden. ttyACM numbers are NOT stable (they shuffle on every reboot/
+# re-enumerate), so a hardcoded ttyACM0 can capture-and-restore over the WRONG
+# board — the bug that renamed a board from another board's parked config. With
+# several Raidens connected and no RAIDEN_FLASH_PORT we REFUSE rather than guess.
+# A board already in BOOTSEL has no serial port, so "none" is fine when mounted.
+resolve_raiden_port() {          # sets globals FLASH_PORT and RESOLVE_ERR
+    local want="$1" link m=()
+    FLASH_PORT=""; RESOLVE_ERR=""
+    if [ -n "$want" ] && [ -c "$want" ]; then FLASH_PORT="$want"; return 0; fi
+    for link in /dev/serial/by-id/usb-Raiden_Pico_*-if00; do
+        [ -e "$link" ] || continue
+        if [ -n "$want" ]; then case "$link" in *"$want"*) ;; *) continue ;; esac; fi
+        m+=("$(readlink -f "$link")")
+    done
+    if [ "${#m[@]}" -eq 1 ]; then FLASH_PORT="${m[0]}"; return 0; fi
+    [ "${#m[@]}" -gt 1 ] && RESOLVE_ERR="ambiguous" || RESOLVE_ERR="none"
+    return 1
+}
+list_raidens() {                 # ambiguity hint: alias/serial token + resolved port
+    local link base
+    for link in /dev/serial/by-id/usb-Raiden_Pico_*-if00; do
+        [ -e "$link" ] || continue
+        base="${link##*/usb-Raiden_Pico_}"; base="${base%-if00}"
+        echo "      RAIDEN_FLASH_PORT=$base   -> $(readlink -f "$link")"
+    done
+}
+resolve_raiden_port "${RAIDEN_FLASH_PORT:-}"
+if [ -z "$ALREADY_MOUNTED" ] && [ "$RESOLVE_ERR" = "ambiguous" ]; then
+    echo "✗ Multiple Raiden boards are connected — refusing to guess which to flash."
+    echo "  Set RAIDEN_FLASH_PORT to the board's alias, chip serial, or /dev path:"
+    list_raidens
+    exit 1
+fi
+if [ -n "$RAIDEN_FLASH_PORT" ] && [ -z "$FLASH_PORT" ] && [ -z "$ALREADY_MOUNTED" ]; then
+    echo "✗ RAIDEN_FLASH_PORT='$RAIDEN_FLASH_PORT' matched no connected Raiden by-id link."
+    echo "  Connected Raidens:"; list_raidens
+    exit 1
+fi
 
 # List the chip serials of every Raiden currently enumerated as a serial port.
 raiden_serials() {

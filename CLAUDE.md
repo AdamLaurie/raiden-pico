@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Operating constraints (read first)
 
 - **Target hardware is a Pico 2 (RP2350), NOT a Pico (RP2040).** All firmware must target the RP2350.
-- **Always flash via the `flash-pico` subagent** — never run `make flash` (or copy a UF2) yourself. The subagent is the only sanctioned way to flash the Raiden Pico; it wraps `make flash` (which reboots the target via `REBOOT BL` over ttyACM0, then copies the UF2 to `/media/$USER/RP2350`).
+- **Always flash via the `flash-pico` subagent** — never run `make flash` (or copy a UF2) yourself. The subagent is the only sanctioned way to flash the Raiden Pico; it wraps `make flash` (which reboots the target via `REBOOT BL` over the **resolved** board port — `RAIDEN_FLASH_PORT` if set (a `/dev` path, board alias, or chip serial), else the sole connected Raiden; with several connected and no `RAIDEN_FLASH_PORT` it refuses rather than guess — then copies the UF2 to `/media/$USER/RP2350`). **On this multi-board bench, pass `RAIDEN_FLASH_PORT=<alias|serial>` to the subagent.**
 - **Use `/dev/ttyACM0`** for your own debugging/testing. **Close the tty when finished**, and never open it except for flashing or testing.
 - `PICO_SDK_PATH=/home/software/unpacked/pico-sdk`
 - You have full control of the Pico 2 and can flash + test it yourself. Verify everything works before notifying the user. Only ask for confirmation when external instruments (e.g. oscilloscope) are needed to validate something.
@@ -17,7 +17,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ./build.sh                         # wraps: mkdir build; cd build; cmake ..; make -j
 cmake -S . -B build -DBOARD=xxl    # alternate board: Olimex RP2350-XXL
 
-# Flash (reboots target via 'REBOOT BL' over ttyACM0, then copies UF2 to /media/$USER/RP2350)
+# Flash (reboots target via 'REBOOT BL' over the resolved port, then copies UF2 to /media/$USER/RP2350)
+# Multiple Raidens connected: RAIDEN_FLASH_PORT=<alias|serial|/dev path> cd build && make flash
 cd build && make flash
 
 # If the firmware hangs and ignores 'REBOOT BL', reset via FTDI DTR→EN:

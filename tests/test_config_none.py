@@ -1152,6 +1152,8 @@ class TestBoardIdentity:
         assert "statcheck" in r
         assert "USB Serial" in r              # the unique chip-ID serial line
         assert "USB Mfr/Prod" in r
+        assert "USB Device:" in r             # host device-path line
+        assert "/dev/statcheck" in r          # the /dev/<alias> udev symlink for a named board
 
     def test_set_name_reports_real_serial(self, raiden):
         # The SET NAME confirmation prints the board's actual by-id path with the

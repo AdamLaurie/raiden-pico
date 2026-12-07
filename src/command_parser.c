@@ -1,4 +1,5 @@
 #include "command_parser.h"
+#include "version.h"
 #include "uart_mux.h"
 #include "uart_cli.h"
 #include "glitch.h"
@@ -76,7 +77,7 @@ static void send_multiline_response(const char* response) {
 // command and by the boot banner in main.c). The version-bump discipline updates
 // the literal here.
 const char *command_parser_version(void) {
-    return "Raiden Pico Glitcher v0.30";
+    return "Raiden Pico Glitcher " RAIDEN_FW_VERSION;
 }
 
 // Push the persisted board_config() record into the live subsystems (glitch
@@ -1001,8 +1002,13 @@ void command_parser_execute(cmd_parts_t *parts) {
             const char *usb_serial = board_config_serial();
             const char *a = board_config_alias();
             uart_cli_printf("USB Alias:    %s\r\n", a[0] ? a : "(unset)");
-            uart_cli_printf("USB Mfr/Prod: Raiden Pico / %s\r\n", a[0] ? a : "unnamed");
+            uart_cli_printf("USB Mfr/Prod: %s / %s\r\n", RAIDEN_USB_MANUFACTURER, a[0] ? a : "unnamed");
             uart_cli_printf("USB Serial:   %s\r\n", usb_serial);
+            if (a[0]) {
+                uart_cli_printf("USB Device:   /dev/%s\r\n", a);
+            } else {
+                uart_cli_printf("USB Device:   /dev/serial/by-id/usb-Raiden_Pico_%s-if00\r\n", usb_serial);
+            }
         }
         uart_cli_printf("API Mode:     %s\r\n", api_mode ? "ON" : "OFF");
         uart_cli_send("\r\n");
@@ -1226,11 +1232,11 @@ void command_parser_execute(cmd_parts_t *parts) {
             }
             const char *now = board_config_alias();
             if (now[0]) {
-                uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: Raiden Pico / %s)\r\n", now, now);
+                uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: %s / %s)\r\n", now, RAIDEN_USB_MANUFACTURER, now);
                 uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_%s-if00\r\n", now, board_config_serial());
                 uart_cli_printf("     With the udev rule installed, also: /dev/%s\r\n", now);
             } else {
-                uart_cli_send("OK: alias cleared — reboot to apply (USB: Raiden Pico, unnamed)\r\n");
+                uart_cli_printf("OK: alias cleared — reboot to apply (USB: %s, unnamed)\r\n", RAIDEN_USB_MANUFACTURER);
             }
         } else if (parts->count != 3) {
             uart_cli_send("ERROR: Usage: SET <PAUSE|WIDTH|GAP|COUNT|VMIN> <value>\r\n");
@@ -1330,9 +1336,9 @@ void command_parser_execute(cmd_parts_t *parts) {
             } else if (strcmp(parts->parts[1], "NAME") == 0) {
                 const char *a = board_config_alias();
                 if (a[0]) {
-                    uart_cli_printf("%s  (USB: Raiden Pico / %s)\r\n", a, a);
+                    uart_cli_printf("%s  (USB: %s / %s)\r\n", a, RAIDEN_USB_MANUFACTURER, a);
                 } else {
-                    uart_cli_send("(unset)  (USB: Raiden Pico)\r\n");
+                    uart_cli_printf("(unset)  (USB: %s)\r\n", RAIDEN_USB_MANUFACTURER);
                 }
             } else {
                 api_error_printf("ERROR: Unknown variable '%s' (use PAUSE/WIDTH/GAP/COUNT/VMIN/NAME)\r\n", parts->parts[1]);

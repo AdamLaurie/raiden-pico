@@ -89,3 +89,28 @@ RDP0 pass that licenses it.
   Now RDP1-ready — Phase B is re-lock to RDP1 + re-run BYPASS. See
   [[project_todo_f4_bypass_bench_test]].
 - ⬜ F2/F3 payloads, when built — start at Phase A.
+
+## Payload load base & regeneration (don't guess this)
+
+Every SRAM payload links at **`0x20000000`** (SRAM base; initial SP `0x20005000`),
+bare `.text`, no startup. "Wrong load base" is failure-mode (2) above — the absolute
+address words in the vector table and literal pool are baked for this base, so a
+payload assembled at base 0 will fault. The base lives in the regen scripts, not in
+anyone's head:
+
+- **F4** (`-mcpu=cortex-m4`): `scripts/gen_f4_payload_hex.sh <src.S>` → writes
+  `stm32_payloads/f4/rdp_bypass_f4_hex.h` (array `f4_rdp_bypass_payload`, `#include`d
+  by `target_uart.c`). Uses `arm-none-eabi-gcc -nostartfiles -Wl,--section-start=.text=0x20000000`.
+- **F1** (`-mcpu=cortex-m3`): `scripts/gen_f1_payload_hex.sh <src.S>` → prints the
+  array to stdout; splice it over the **inline** `f103_rdp_bypass_payload[]` in
+  `target_uart.c` (F1 is inline, not a hex.h). Same load base.
+
+To verify an inline array matches its `.S` without the script:
+`arm-none-eabi-as -mcpu=cortex-m3 -mthumb x.S -o x.o && arm-none-eabi-ld -Ttext=0x20000000 x.o -o x.elf && arm-none-eabi-objcopy -O binary x.elf x.bin`,
+then compare `x.bin` to the array bytes.
+
+- ✅ `stm32_payloads/f1/rdp_bypass.S` (F1 BYPASS, flow-controlled, 872 B) —
+  **validated 2026-12-05** on an F103: RDP0 pattern proof (`00..FF` written via
+  bootloader, dumped byte-identical), RDP1 dump of the same pattern, and a full
+  128 KB dump with zero corruption / no tail loss. Inline array confirmed
+  byte-identical to the source linked at 0x20000000.

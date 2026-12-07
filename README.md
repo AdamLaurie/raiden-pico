@@ -167,20 +167,27 @@ name rather than by hex serial.
 - `SET NAME -` (a lone dash) clears the alias.
 - **Takes effect on the next reboot/replug** — USB descriptors are read once at
   enumeration and cached by the host. The reply says so.
-- The board advertises USB manufacturer `Raiden Pico` and product `<alias>`, so
-  after reboot the stable by-id port carries both:
-  `/dev/serial/by-id/usb-Raiden_Pico_<alias>_<serial>-if00`, and `lsusb` shows
-  the `Raiden Pico` manufacturer on every board (aliased or not — unaliased, the
-  product is also `Raiden Pico`).
+- The board advertises USB manufacturer `Raiden Pico <version>` (e.g. `Raiden Pico
+  v0.30`) and product `<alias>`, so after reboot the by-id port carries both plus
+  the firmware version:
+  `/dev/serial/by-id/usb-Raiden_Pico_<version>_<alias>_<serial>-if00`, and `lsusb`
+  shows `Raiden Pico <version> <alias>` on every board — a quick at-a-glance "is
+  this board up to date?" check (`lsusb -v` also reports it as `bcdDevice`). Because
+  the version is in the by-id path, that full path changes on every firmware bump —
+  prefer the `/dev/<alias>` symlink below as the stable handle.
 - **For a bare `/dev/<alias>` symlink** (e.g. `/dev/bench-f4`), install the host
-  udev rule — see [udev/README.md](udev/README.md). It's a single static rule
-  (the alias *is* the product string), so each board appears at `/dev/<its-alias>`
-  and you open a target by name, no serial lookup.
+  udev rule — see [udev/README.md](udev/README.md). It mirrors the product string
+  (the alias) into `/dev/<alias>` and matches the vendor by glob (`Raiden_Pico*`),
+  so it is **version-independent** — `/dev/<alias>` stays put across firmware bumps
+  even though the by-id path doesn't. Open a target by name, no serial lookup.
 - Blocked while `ARMED` (flash erase must not race the glitch engine) — disarm first.
 
 **`GET NAME`** - Show the current alias and USB product name (unset → `Raiden Pico`).
 
-`STATUS` also prints `USB Alias`, `USB Product` and `USB Serial`.
+`STATUS` also prints `USB Alias`, `USB Mfr/Prod`, `USB Serial`, and `USB Device`
+(the `/dev/<alias>` symlink for a named board, else the `/dev/serial/by-id/...`
+path). The boot banner's `Board:` line shows the same device path, e.g.
+`Board:  bench-f4  [2B8606BB0AFCC5D6]  /dev/bench-f4`.
 
 ##### Example — four boards on one host
 
@@ -189,21 +196,22 @@ that name no matter which `ttyACM<n>` the kernel assigned this boot:
 
 ```
 $ ls -l /dev/serial/by-id/
-usb-Raiden_Pico_bench-f4_2B8606BB0AFCC5D6-if00   -> ../../ttyACM0
-usb-Raiden_Pico_hackerthon_43D483AE8EAE471A-if00 -> ../../ttyACM1
-usb-Raiden_Pico_stm32f4_9E20E004EC356976-if00    -> ../../ttyACM2
-usb-Raiden_Pico_stm32f1_163D667A014879E4-if00    -> ../../ttyACM3
+usb-Raiden_Pico_v0.30_bench-f4_2B8606BB0AFCC5D6-if00   -> ../../ttyACM0
+usb-Raiden_Pico_v0.30_hackerthon_43D483AE8EAE471A-if00 -> ../../ttyACM1
+usb-Raiden_Pico_v0.30_stm32f4_9E20E004EC356976-if00    -> ../../ttyACM2
+usb-Raiden_Pico_v0.30_stm32f1_163D667A014879E4-if00    -> ../../ttyACM3
 ```
 
-The alias is the USB product string, so `lsusb` shows it too (manufacturer
-`Raiden Pico` on every board; the device numbers are ephemeral):
+The alias is the USB product string and the firmware version is in the
+manufacturer string, so `lsusb` shows both (a board on an older build stands out
+at a glance; the device numbers are ephemeral):
 
 ```
 $ lsusb | grep 2e8a
-Bus 003 Device 102: ID 2e8a:0009 Raiden Pico bench-f4
-Bus 003 Device 109: ID 2e8a:0009 Raiden Pico hackerthon
-Bus 003 Device 107: ID 2e8a:0009 Raiden Pico stm32f4
-Bus 003 Device 108: ID 2e8a:0009 Raiden Pico stm32f1
+Bus 003 Device 102: ID 2e8a:0009 Raiden Pico v0.30 bench-f4
+Bus 003 Device 109: ID 2e8a:0009 Raiden Pico v0.30 hackerthon
+Bus 003 Device 107: ID 2e8a:0009 Raiden Pico v0.30 stm32f4
+Bus 003 Device 108: ID 2e8a:0009 Raiden Pico v0.29 stm32f1   # <- stale, needs a reflash
 ```
 
 With the [udev rule](udev/README.md) installed each board also gets a bare
@@ -219,16 +227,19 @@ $ ls -l /dev/bench-f4 /dev/hackerthon /dev/stm32f4 /dev/stm32f1
 ```
 
 ```bash
-RAIDEN_PORT=/dev/stm32f4 pytest tests/ -v     # drive the F4 board's CLI
-RAIDEN_FLASH_PORT=/dev/stm32f1 make flash     # flash ONLY the F1 board
+RAIDEN_PORT=/dev/stm32f4 pytest tests/ -v   # drive the F4 board's CLI
+RAIDEN_FLASH_PORT=stm32f1 make flash        # flash ONLY the F1 board (by alias)
 ```
 
 - **`RAIDEN_PORT`** overrides which port the host tools / tests open (default
   `/dev/ttyACM0`).
 - **`RAIDEN_FLASH_PORT`** tells `make flash` which board to reboot into the
-  bootloader when several are connected (default `/dev/ttyACM0`). Only that
-  board is flashed; its config is captured and restored by chip serial, and the
-  other three are left untouched.
+  bootloader. It accepts a board **alias** (`stm32f1`), a **chip serial**, or a
+  `/dev` path — `make flash` resolves it via `/dev/serial/by-id` (no hardcoded
+  `ttyACM`). With one Raiden connected it auto-detects it; with several connected
+  and `RAIDEN_FLASH_PORT` unset it **refuses rather than guess** (and lists the
+  boards). Only the chosen board is flashed; its config is captured and restored
+  by chip serial, and the others are left untouched.
 
 #### Persistent Config
 

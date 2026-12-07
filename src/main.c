@@ -75,7 +75,14 @@ int main() {
         const char *alias = board_config_alias();
         glitch_config_t *gc = glitch_get_config();
         printf("\n%s\n", command_parser_version());
-        printf("Board:  %s  [%s]\n", alias[0] ? alias : "(unnamed)", serial);
+        if (alias[0]) {
+            // /dev/<alias> is the udev symlink the host rule creates from the
+            // alias (the USB product string) — so a named board prints where it
+            // appears on the host, not just its hex serial.
+            printf("Board:  %s  [%s]  /dev/%s\n", alias, serial, alias);
+        } else {
+            printf("Board:  (unnamed)  [%s]\n", serial);
+        }
         printf("Glitch: PAUSE=%u WIDTH=%u GAP=%u COUNT=%u VMIN=%umV\n",
                gc->pause_cycles, gc->width_cycles, gc->gap_cycles, gc->count, gc->vmin_mv);
         printf("Ready - type HELP\n\n");

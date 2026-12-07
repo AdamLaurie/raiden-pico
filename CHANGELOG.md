@@ -1,9 +1,30 @@
-## [0.30] — 2026-12-07 — Alphabetical HELP; doc/code sync fixes
+## [0.30] — 2026-12-07 — Alphabetical HELP; doc/code sync fixes; board device path; version in USB name
 
 ### Changed
+- **Firmware version now shows in the USB identity**, as an at-a-glance "is this
+  board up to date?" reminder. The USB **manufacturer** string is now
+  `Raiden Pico <version>` (e.g. `Raiden Pico v0.30`), so plain `lsusb` reads
+  `Raiden Pico v0.30 <alias>`; the version is also set as `bcdDevice` (`lsusb -v`).
+  The version is defined once in the new `include/version.h` (`RAIDEN_FW_VERSION`
+  + `RAIDEN_FW_BCD`) and drives the `VERSION` command, boot banner, STATUS/GET/SET
+  NAME `(USB: …)` lines, the manufacturer string, and `bcdDevice`.
+  - The version now appears in the `/dev/serial/by-id/` path too
+    (`usb-Raiden_Pico_<version>_<alias>_<serial>-if00`), so that full path changes
+    each bump — use the `/dev/<alias>` symlink as the stable handle.
+  - The host udev rule (`udev/99-raiden-pico.rules`) now matches the vendor by glob
+    (`Raiden_Pico*`) so `/dev/<alias>` keeps working across versions. **Reinstall
+    the rule once** after upgrading (`sudo cp … && sudo udevadm control --reload &&
+    sudo udevadm trigger`).
 - **`HELP` is now alphabetical**: sections are ordered A→Z by title, commands are
   ordered A→Z within each section, and sub-commands are ordered A→Z within each
   command. (Functional section grouping is kept — the titles carry wiring context.)
+- **Board identity now shows the host device path.** The boot banner's `Board:`
+  line and `STATUS` append `/dev/<alias>` for a named board — e.g.
+  `Board:  bench-f4  [2B8606BB0AFCC5D6]  /dev/bench-f4` and `USB Device: /dev/bench-f4`.
+  `/dev/<alias>` is the udev symlink the host rule creates from the alias, so you
+  see where the board appears on the host, not just its hex serial. An unnamed board
+  shows `(unnamed)` / the `/dev/serial/by-id/...` path instead (no symlink without
+  an alias).
 - **New `== Experimental ==` section** in `HELP` (and a matching *Experimental*
   section in the README) collects the research / proof-of-concept commands that
   were previously undocumented in `HELP`: `TARGET GLITCH SHADOWSCAN`, `LPCBYPASS`,

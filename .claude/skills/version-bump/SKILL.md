@@ -1,6 +1,6 @@
 ---
 name: version-bump
-description: Firmware-change discipline for Raiden Pico — any firmware change (src/*.c, src/*.pio, include/*.h that alters the built raiden_pico.uf2's behavior or output) that will be committed/pushed MUST carry a version bump relative to the version LIVE on main. The bump is per released batch, NOT per edit: once the current uncommitted working tree is already ahead of main's version, further edits in the same uncommitted batch need NO additional bump. The version is what the VERSION command prints, in src/command_parser.c. Also: if any source file is touched between testing and committing/pushing, a full flash + retest is required before the push. Invoke whenever you edit firmware source, are about to build + flash a firmware change, or are about to commit/push firmware.
+description: Firmware-change discipline for Raiden Pico — any firmware change (src/*.c, src/*.pio, include/*.h that alters the built raiden_pico.uf2's behavior or output) that will be committed/pushed MUST carry a version bump relative to the version LIVE on main. Determine that baseline by fetching the remote FIRST (git fetch origin; read origin/main's version) — never a local or un-fetched ref, which can be stale after a merge. The bump is per released batch, NOT per edit: once the current uncommitted working tree is already ahead of main's version, further edits in the same uncommitted batch need NO additional bump. The version lives in ONE place — RAIDEN_FW_VERSION and RAIDEN_FW_BCD in include/version.h (surfaced by the VERSION command, boot banner, USB manufacturer string + bcdDevice); bump both together. Also: if any source file is touched between testing and committing/pushing, a full flash + retest is required before the push. Invoke whenever you edit firmware source, are about to build + flash a firmware change, or are about to commit/push firmware.
 ---
 
 # Every firmware change bumps the version
@@ -30,18 +30,58 @@ working tree**, and it is **per released batch, not per edit**:
 So the question is never "did I edit firmware?" — it's "**is my working-tree version
 already ahead of `main`?**" If yes, you're done; if no, bump once.
 
-## Where the version lives
+## Determine `main`'s version from the REMOTE, after a fetch — never a local ref
 
-A single string printed by the `VERSION` command:
+"The version LIVE on `main`" means what is **actually on the remote `main` right
+now** — not what your local checkout thinks. Both your local `main` branch and even
+`origin/main` can be **stale**: a merged PR (someone else's, or your own from
+another machine) advances the remote `main` without touching your local refs until
+you fetch. Bump against a stale ref and you under-count — you can ship a version
+that is *behind or equal to* one already released, exactly the ambiguity this skill
+exists to prevent.
 
-```c
-// src/command_parser.c — the VERSION handler
-uart_cli_send("Raiden Pico Glitcher vX.Y\r\n");
+**Always fetch first, then read the version from the freshly-updated remote ref:**
+
+```bash
+git fetch origin --quiet
+git show origin/main:src/command_parser.c | grep -m1 'Glitcher v'   # ← the LIVE main version
 ```
 
-Find it: `grep -n 'Glitcher v' src/command_parser.c`. **Keep the `Raiden Pico
-Glitcher v` prefix** — host tooling and `tests/conftest.py` gate on the word
-"Raiden", and STATUS/scripts surface this string.
+Do NOT compute the bump from `git show main:...` (your local branch — often far
+behind) or from an `origin/main` you have not fetched **this session**. If the
+fetch moves `origin/main`, re-derive the bump from the new value before committing.
+(This rule exists because a bump was once computed against an un-fetched
+`origin/main` that was two releases stale — the branch had in fact already been
+merged to `main` at a higher version, so the local ref lied.)
+
+Your branch may also sit *ahead* of the live `main` on commits not merged yet (a
+prior unmerged PR, or earlier work this session). That does not change the
+baseline: the bump is still measured from the freshly-fetched `origin/main`; being
+already ahead of it just means "do not bump again" (see above).
+
+## Where the version lives
+
+**One source of truth: `include/version.h`.** Two macros:
+
+```c
+#define RAIDEN_FW_VERSION "v0.30"   // the vX.Y string
+#define RAIDEN_FW_BCD     0x0030    // the SAME version as USB bcdDevice (0xMMNN, BCD)
+```
+
+Everything derives from them, so a bump is ONE edit (two adjacent lines):
+- `command_parser_version()` in `src/command_parser.c` returns
+  `"Raiden Pico Glitcher " RAIDEN_FW_VERSION` — the `VERSION`/`VER` command + boot banner.
+- The USB **manufacturer** string `RAIDEN_USB_MANUFACTURER` = `"Raiden Pico "
+  RAIDEN_FW_VERSION`, so the version shows in `lsusb`, in the
+  `/dev/serial/by-id/` path (ID_VENDOR), and in STATUS / SET NAME / GET NAME's
+  `(USB: …)` lines.
+- `bcdDevice` in the USB device descriptor = `RAIDEN_FW_BCD` (`lsusb -v`).
+
+Find it: `grep -n 'RAIDEN_FW_VERSION\|RAIDEN_FW_BCD' include/version.h`. **Keep the
+`v` prefix and the `Raiden Pico Glitcher ` / `Raiden Pico ` wrappers** — host
+tooling and `tests/conftest.py` gate on the word "Raiden". **Bump BOTH macros
+together** (e.g. `v0.31` ⇒ `0x0031`); a mismatch makes `lsusb -v` disagree with
+the `VERSION` command.
 
 ## How to bump
 
@@ -84,13 +124,16 @@ change the binary, so they need a test re-run but not a re-flash.
 
 ## Checklist
 
+- [ ] **Ran `git fetch origin` and read `main`'s live version from `origin/main`
+      (the remote), not a local/stale ref** — that freshly-fetched value is the bump
+      baseline.
 - [ ] Did this change alter firmware behavior or output (`src/*.c`, `src/*.pio`,
-      `include/*.h`)? → ensure the working-tree version is ahead of `main`. If it
-      already is (you bumped earlier in this uncommitted batch), do NOT bump again.
+      `include/*.h`)? → ensure the working-tree version is ahead of that live `main`.
+      If it already is (you bumped earlier in this uncommitted batch), do NOT bump again.
 - [ ] **No firmware source edited since the last flash+test?** If any was, re-flash
       the freshly-built firmware and re-run the tests green BEFORE committing/pushing.
-- [ ] Version string in `src/command_parser.c` (VERSION handler) updated, bumped
-      from the LIVE-on-`main` version (one bump per uncommitted batch).
+- [ ] `RAIDEN_FW_VERSION` **and** `RAIDEN_FW_BCD` in `include/version.h` updated
+      together, bumped from the LIVE-on-`main` version (one bump per uncommitted batch).
 - [ ] **`CHANGELOG.md` entry added** for the new version (Added/Changed/Fixed/Removed).
 - [ ] The bump + changelog ride in the **same commit** as the firmware change.
 - [ ] Flashed + verified `VERSION` on the device matches the bumped source
