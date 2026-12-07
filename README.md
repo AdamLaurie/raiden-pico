@@ -182,6 +182,54 @@ name rather than by hex serial.
 
 `STATUS` also prints `USB Alias`, `USB Product` and `USB Serial`.
 
+##### Example — four boards on one host
+
+Name each board for the target it drives, and every board stays addressable by
+that name no matter which `ttyACM<n>` the kernel assigned this boot:
+
+```
+$ ls -l /dev/serial/by-id/
+usb-Raiden_Pico_bench-f4_2B8606BB0AFCC5D6-if00   -> ../../ttyACM0
+usb-Raiden_Pico_hackerthon_43D483AE8EAE471A-if00 -> ../../ttyACM1
+usb-Raiden_Pico_stm32f4_9E20E004EC356976-if00    -> ../../ttyACM2
+usb-Raiden_Pico_stm32f1_163D667A014879E4-if00    -> ../../ttyACM3
+```
+
+The alias is the USB product string, so `lsusb` shows it too (manufacturer
+`Raiden Pico` on every board; the device numbers are ephemeral):
+
+```
+$ lsusb | grep 2e8a
+Bus 003 Device 102: ID 2e8a:0009 Raiden Pico bench-f4
+Bus 003 Device 109: ID 2e8a:0009 Raiden Pico hackerthon
+Bus 003 Device 107: ID 2e8a:0009 Raiden Pico stm32f4
+Bus 003 Device 108: ID 2e8a:0009 Raiden Pico stm32f1
+```
+
+With the [udev rule](udev/README.md) installed each board also gets a bare
+`/dev/<name>` symlink, so you address one by its target — never by hex serial or
+a shifting `ttyACM` number:
+
+```
+$ ls -l /dev/bench-f4 /dev/hackerthon /dev/stm32f4 /dev/stm32f1
+/dev/bench-f4   -> ttyACM0
+/dev/hackerthon -> ttyACM1
+/dev/stm32f4    -> ttyACM2
+/dev/stm32f1    -> ttyACM3
+```
+
+```bash
+RAIDEN_PORT=/dev/stm32f4 pytest tests/ -v     # drive the F4 board's CLI
+RAIDEN_FLASH_PORT=/dev/stm32f1 make flash     # flash ONLY the F1 board
+```
+
+- **`RAIDEN_PORT`** overrides which port the host tools / tests open (default
+  `/dev/ttyACM0`).
+- **`RAIDEN_FLASH_PORT`** tells `make flash` which board to reboot into the
+  bootloader when several are connected (default `/dev/ttyACM0`). Only that
+  board is flashed; its config is captured and restored by chip serial, and the
+  other three are left untouched.
+
 #### Persistent Config
 
 The same top-sector store that holds the alias also holds the **default glitch
