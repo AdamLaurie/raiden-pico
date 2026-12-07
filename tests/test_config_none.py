@@ -1084,10 +1084,61 @@ class TestI2CStretchDly:
 # SET NAME writes the alias to the top flash sector; the USB product string
 # (iProduct) only changes on the next reboot, which these USB-only tests can't
 # force. So we assert on the CLI text (which reflects the RAM cache immediately),
-# not on the enumerated descriptor. Flash is written here, so keep writes few;
-# the final test leaves the alias cleared so the bench starts from a clean slate.
+# not on the enumerated descriptor. Flash is written here, so keep writes few.
+# An autouse fixture snapshots the board's alias + glitch params first and
+# restores them after each test, so running this suite never leaves the bench
+# board renamed/wiped (a later `make flash` would otherwise "preserve" that).
+
+
+def _snapshot_board_config(raiden):
+    """Capture the board's alias + glitch params via dedicated GET queries, so a
+    test that mutates them can be rolled back. Robust by design: it reads each
+    value with its own GET rather than scraping the multi-line CONFIG dump (which
+    can truncate and silently drop a line). Returns (alias_or_None, {param: val})."""
+    def get_num(cmd):
+        lines = [l for l in raiden.cmd(cmd).splitlines() if l.strip()]
+        for l in reversed(lines):
+            m = re.search(r"(\d+)", l)
+            if m and not l.strip().startswith(cmd):
+                return m.group(1)
+        return None
+
+    alias = None
+    for ln in raiden.cmd("GET NAME").splitlines():
+        t = ln.strip()
+        if not t or t.startswith("GET") or t.startswith(">"):
+            continue
+        if "unset" in t.lower():
+            break
+        tok = t.split()[0]
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,31}", tok):
+            alias = tok
+        break
+    params = {p: get_num(f"GET {p}") for p in ("PAUSE", "WIDTH", "GAP", "VMIN", "COUNT")}
+    return alias, params
+
+
+def _restore_board_config(raiden, snap):
+    """Replay a _snapshot_board_config() capture and persist it, so the bench
+    board's name + defaults survive the test run intact."""
+    alias, params = snap
+    raiden.cmd(f"SET NAME {alias}" if alias else "SET NAME -")
+    for p, v in params.items():
+        if v is not None:
+            raiden.cmd(f"SET {p} {v}")
+    raiden.cmd("CONFIG SAVE")
+
 
 class TestBoardIdentity:
+
+    @pytest.fixture(autouse=True)
+    def _preserve_identity(self, raiden):
+        # These tests set/clear the alias; without this the suite would leave the
+        # bench board renamed or unnamed and persist it to flash. Snapshot first,
+        # restore after each test. (The crowbar is untouched, so it is left alone.)
+        snap = _snapshot_board_config(raiden)
+        yield
+        _restore_board_config(raiden, snap)
 
     def test_set_get_name(self, raiden):
         r = raiden.cmd("SET NAME bench-test1")
@@ -1101,6 +1152,34 @@ class TestBoardIdentity:
         assert "statcheck" in r
         assert "USB Serial" in r              # the unique chip-ID serial line
         assert "USB Mfr/Prod" in r
+        assert "USB Device:" in r             # host device-path line
+        assert "/dev/statcheck" in r          # the /dev/<alias> udev symlink for a named board
+
+    def test_set_name_reports_real_serial(self, raiden):
+        # The SET NAME confirmation prints the board's actual by-id path with the
+        # real 16-hex chip serial filled in — NOT a literal "<serial>" placeholder
+        # (regression: that half of the line was once hardcoded text). And the
+        # serial it shows is the one shared source (board_config_serial), so it
+        # equals STATUS's "USB Serial" and the USB iSerial descriptor / by-id port.
+        before = raiden.cmd("GET NAME")
+        prev = None
+        for ln in before.splitlines():
+            t = ln.strip()
+            if t and not t.startswith("GET") and not t.startswith(">"):
+                if "unset" not in t.lower():
+                    prev = t.split()[0]
+                break
+        try:
+            r = raiden.cmd("SET NAME serialchk")
+            assert "<serial>" not in r         # placeholder must be substituted
+            m = re.search(r"usb-Raiden_Pico_serialchk_([0-9A-Fa-f]{16})-if00", r)
+            assert m, f"no real by-id serial in SET NAME output: {r!r}"
+            serial = m.group(1)
+            st = raiden.cmd("STATUS", wait=2)
+            sm = re.search(r"USB Serial:\s*([0-9A-Fa-f]{16})", st)
+            assert sm and sm.group(1) == serial  # one shared serial, not two sources
+        finally:
+            raiden.cmd(f"SET NAME {prev}" if prev else "SET NAME -")
 
     def test_set_name_missing_arg_errors(self, raiden):
         r = raiden.cmd("SET NAME")
@@ -1136,38 +1215,12 @@ class TestConfigStore:
 
     @pytest.fixture(autouse=True)
     def _preserve_config(self, raiden):
-        # Capture via dedicated GET queries (robust) rather than scraping the
-        # multi-line CONFIG dump (which can truncate and silently drop a line),
-        # so the bench board's name + glitch defaults are reliably restored. These
-        # tests don't touch the crowbar, so it is left alone.
-        import re
-
-        def get_num(cmd):
-            lines = [l for l in raiden.cmd(cmd).splitlines() if l.strip()]
-            for l in reversed(lines):
-                m = re.search(r"(\d+)", l)
-                if m and not l.strip().startswith(cmd):
-                    return m.group(1)
-            return None
-
-        alias = None
-        for ln in raiden.cmd("GET NAME").splitlines():
-            t = ln.strip()
-            if not t or t.startswith("GET") or t.startswith(">"):
-                continue
-            if "unset" in t.lower():
-                break
-            tok = t.split()[0]
-            if re.fullmatch(r"[A-Za-z0-9._-]{1,31}", tok):
-                alias = tok
-            break
-        params = {p: get_num(f"GET {p}") for p in ("PAUSE", "WIDTH", "GAP", "VMIN", "COUNT")}
+        # Snapshot the board's name + glitch defaults and replay them afterward,
+        # so these persist/wipe tests leave the bench board intact. Shared with
+        # TestBoardIdentity via the module-level helpers. Crowbar is left alone.
+        snap = _snapshot_board_config(raiden)
         yield
-        raiden.cmd(f"SET NAME {alias}" if alias else "SET NAME -")
-        for p, v in params.items():
-            if v is not None:
-                raiden.cmd(f"SET {p} {v}")
-        raiden.cmd("CONFIG SAVE")
+        _restore_board_config(raiden, snap)
 
     def test_config_dump_is_replayable(self, raiden):
         raiden.cmd("SET WIDTH 123")

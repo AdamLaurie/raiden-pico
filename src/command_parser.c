@@ -1,4 +1,5 @@
 #include "command_parser.h"
+#include "version.h"
 #include "uart_mux.h"
 #include "uart_cli.h"
 #include "glitch.h"
@@ -10,7 +11,6 @@
 #include "jtag.h"
 #include "board_config.h"
 #include "pico/stdlib.h"
-#include "pico/unique_id.h"
 #include "hardware/watchdog.h"
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
@@ -77,7 +77,7 @@ static void send_multiline_response(const char* response) {
 // command and by the boot banner in main.c). The version-bump discipline updates
 // the literal here.
 const char *command_parser_version(void) {
-    return "Raiden Pico Glitcher v0.28";
+    return "Raiden Pico Glitcher " RAIDEN_FW_VERSION;
 }
 
 // Push the persisted board_config() record into the live subsystems (glitch
@@ -617,27 +617,49 @@ void command_parser_execute(cmd_parts_t *parts) {
     // Execute commands
     if (strcmp(parts->parts[0], "HELP") == 0) {
         uart_cli_send("=== Raiden Pico Command Reference ===\r\n\r\n");
+        uart_cli_send("== ADC ==\r\n");
+        uart_cli_send("ADC                    - Read both: ADC0/GP26 (target VDD) + ADC1/GP27 (shunt)\r\n");
+        uart_cli_send("ADC 0                  - Read ADC0/GP26 only (target VDD monitor)\r\n");
+        uart_cli_send("ADC 1                  - Read ADC1/GP27 only (shunt current monitor)\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== ADC Trace (GP27/ADC1 shunt current) ==\r\n");
+        uart_cli_send("TRACE                  - Show trace status\r\n");
+        uart_cli_send("TRACE [samples] [pre%] - Start ADC trace (~2us/sample, default 4096/50%)\r\n");
+        uart_cli_send("TRACE ARM              - Arm trace (trigger only, no glitch)\r\n");
+        uart_cli_send("TRACE DUMP             - Dump raw ADC samples (hex)\r\n");
+        uart_cli_send("TRACE RATE <clkdiv>    - Set ADC rate (0=2us, 50=100us, 500=1ms/sample)\r\n");
+        uart_cli_send("TRACE RESET            - Discard trace and reset to IDLE\r\n");
+        uart_cli_send("TRACE STATUS           - Check trace state (IDLE/RUNNING/COMPLETE)\r\n");
+        uart_cli_send("  Usage: TRIGGER UART 79 → TRACE 4096 50 → ARM TRACE → (trigger event)\r\n");
+        uart_cli_send("         TRACE STATUS → TRACE DUMP → ARM OFF\r\n");
+        uart_cli_send("\r\n");
         uart_cli_send("== API Mode (for scripting) ==\r\n");
         uart_cli_send("API [ON|OFF]           - Enable/disable/show API mode (minimal output)\r\n");
         uart_cli_send("ERROR                  - Get last error message\r\n");
-        uart_cli_send("\r\n");
         uart_cli_send("API Mode Response Format:\r\n");
         uart_cli_send("  .  = Command received\r\n");
         uart_cli_send("  +  = Command succeeded\r\n");
         uart_cli_send("  !  = Command failed (use ERROR to get details)\r\n");
         uart_cli_send("\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== Board Identity ==\r\n");
+        uart_cli_send("GET NAME                  - Show the current alias / USB product name\r\n");
+        uart_cli_send("SET NAME <alias>          - Persist a per-board USB alias ('-' clears)\r\n");
+        uart_cli_send("                            Appears in iProduct + /dev/serial/by-id name;\r\n");
+        uart_cli_send("                            reboot to apply. Serial = chip unique ID.\r\n");
+        uart_cli_send("\r\n");
         uart_cli_send("== ChipSHOUTER Control ==\r\n");
         uart_cli_send("CS ARM                    - Arm ChipSHOUTER\r\n");
         uart_cli_send("CS DISARM                 - Disarm ChipSHOUTER\r\n");
+        uart_cli_send("CS FAULTS                 - Get ChipSHOUTER fault status\r\n");
         uart_cli_send("CS FIRE                   - Trigger ChipSHOUTER\r\n");
+        uart_cli_send("CS HVOUT                  - Query HV output status\r\n");
         uart_cli_send("CS PULSE [<80-1000>]      - Set/get ChipSHOUTER pulse width (ns)\r\n");
         uart_cli_send("CS RESET                  - Reset ChipSHOUTER and verify errors cleared\r\n");
         uart_cli_send("CS STATUS                 - Get ChipSHOUTER status\r\n");
         uart_cli_send("CS TRIGGER HW <HIGH|LOW>  - Set HW trigger (active high/low w/ pull)\r\n");
         uart_cli_send("CS TRIGGER SW             - Set SW trigger (fires via interrupt)\r\n");
         uart_cli_send("CS VOLTAGE [<150-500>]    - Set/get ChipSHOUTER voltage (V)\r\n");
-        uart_cli_send("CS HVOUT                  - Query HV output status\r\n");
-        uart_cli_send("CS FAULTS                 - Get ChipSHOUTER fault status\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== Clock Generator ==\r\n");
         uart_cli_send("CLOCK [<freq>] [ON|OFF]   - Set/get clock frequency and enable/disable\r\n");
@@ -650,31 +672,45 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("  TARG B → TARGET BOOTLOADER\r\n");
         uart_cli_send("  SET P 1000 → SET PAUSE 1000             TRIG G R → TRIGGER GPIO RISING\r\n");
         uart_cli_send("\r\n");
-        uart_cli_send("== Board Identity ==\r\n");
-        uart_cli_send("SET NAME <alias>          - Persist a per-board USB alias ('-' clears)\r\n");
-        uart_cli_send("                            Appears in iProduct + /dev/serial/by-id name;\r\n");
-        uart_cli_send("                            reboot to apply. Serial = chip unique ID.\r\n");
-        uart_cli_send("GET NAME                  - Show the current alias / USB product name\r\n");
+        uart_cli_send("== Experimental (research — incomplete/unstable, may change or be removed) ==\r\n");
+        uart_cli_send("SWD LEAKPROBE <addr>   - Flash-read-leak probe: raw data+RDBUFF+sticky, SRAM-baselined\r\n");
+        uart_cli_send("TARGET GLITCH ETSRECON [phases] [reps]  - Equiv-time power recon of boot-ROM RDP-check window; no glitch (def 80/300) [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH LPCBYPASS [count]         - ADC-gated Vglitch vs CRP-locked LPC (VMIN=depth, WIDTH=dwell; def 1) [LPC]\r\n");
+        uart_cli_send("TARGET GLITCH ROMFPB                    - FPB-remap boot-ROM RDP check, read flash over I2C; no glitch [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH ROMFPBCTL                 - ROMFPB control: same early-attach flow, no FPB patch [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH ROMGADGET [N|0xADDR]      - SRAM-boot gadget into boot-ROM read loop, SWD-recover byte [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH SHADOWSCAN [attempts]     - Fast POR+dip timing pre-screen, watch OPTCR RDP byte (def 5000) [STM32F4]\r\n");
         uart_cli_send("\r\n");
-        uart_cli_send("== Persistent Config ==\r\n");
-        uart_cli_send("CONFIG                    - Dump live settings as a replayable recipe\r\n");
-        uart_cli_send("CONFIG SAVE               - Persist live settings as the power-on defaults\r\n");
-        uart_cli_send("CONFIG RESTORE            - Reload the saved settings (live, no reboot)\r\n");
-        uart_cli_send("CONFIG WIPE               - Reset to defaults, keep the board name\r\n");
-        uart_cli_send("CONFIG WIPEALL            - Reset to defaults AND clear the board name\r\n");
-        uart_cli_send("                            (alias + glitch params + crowbar; survives make flash)\r\n");
+        uart_cli_send("== External PSU (TENMA 72-2540 / Korad) ==\r\n");
+        uart_cli_send("PSU BAUD [rate]        - Show/set PSU UART baud (default 9600; 1200-921600)\r\n");
+        uart_cli_send("PSU CURR <mA>          - Set current limit (0-5000 mA)\r\n");
+        uart_cli_send("PSU ID                 - Identify the PSU (connectivity check)\r\n");
+        uart_cli_send("PSU ON | OFF           - Enable / disable output\r\n");
+        uart_cli_send("PSU RELEASE            - Return GP10/11 to the target power group\r\n");
+        uart_cli_send("PSU STATUS             - Read Vset/Iset (configured) + Vout/Iout + CV/CC + output state\r\n");
+        uart_cli_send("PSU VOLT <mV>          - Set output voltage (0-30000 mV)\r\n");
+        uart_cli_send("  UART1 on GP10/GP11 @ 9600 8N1 default (PSU BAUD to change; needs a MAX3232 on the DB9).\r\n");
+        uart_cli_send("  While claimed the PSU is the target supply: TARGET POWER ON/OFF/CYCLE and the\r\n");
+        uart_cli_send("  auto power-on drive its output; TARGET POWER INT is refused (needs GP10/11);\r\n");
+        uart_cli_send("  TARGET POWER EXT + the GP12 crowbar gate stay usable alongside the PSU.\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== General ==\r\n");
+        uart_cli_send("PINS                   - Show GPIO pin assignments\r\n");
+        uart_cli_send("REBOOT                 - Reboot Raiden Pico\r\n");
+        uart_cli_send("STATUS                 - Show current configuration and state\r\n");
+        uart_cli_send("VERSION                - Show firmware version and features\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== Glitch Configuration ==\r\n");
         uart_cli_send("GET [PAUSE|WIDTH|GAP|COUNT|VMIN] - Get current glitch parameter(s)\r\n");
         uart_cli_send("SET [PAUSE|WIDTH|GAP|COUNT] [<cycles>] - Set/get glitch parameter(s)\r\n");
         uart_cli_send("       WIDTH/GAP are exact pin times; PIO minimum WIDTH 3, GAP 4 cycles\r\n");
         uart_cli_send("       PAUSE 0 = no pause (min latency); non-zero PAUSE must be >= trigger offset\r\n");
+        uart_cli_send("SET BP LIST / CLEAR [slot|ALL]          - List/clear breakpoints\r\n");
+        uart_cli_send("SET BP <slot> <name|0xADDR> [HARD|SOFT] - Set FPB breakpoint\r\n");
         uart_cli_send("SET VMIN <mV>             - 0 = WIDTH-only PIO pulse, !=0 = ADC-gated drop\r\n");
         uart_cli_send("                            (CPU-side, drops GP10/11/12 until ADC<VMIN,\r\n");
         uart_cli_send("                             WIDTH cycles act as minimum dwell)\r\n");
         uart_cli_send("  Example: SET WIDTH 150 = 1us (150 cycles × 6.67ns @ 150MHz)\r\n");
-        uart_cli_send("SET BP <slot> <name|0xADDR> [HARD|SOFT] - Set FPB breakpoint\r\n");
-        uart_cli_send("SET BP LIST / CLEAR [slot|ALL]          - List/clear breakpoints\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== Glitch Control ==\r\n");
         uart_cli_send("ARM [ON|OFF|TRACE]     - Arm/disarm/show (TRACE = trigger only, no glitch)\r\n");
@@ -688,136 +724,35 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("RESET                  - Reset system\r\n");
         uart_cli_send("STATUS                 - Show current status (incl. GP22 fired-marker level)\r\n");
         uart_cli_send("\r\n");
-        uart_cli_send("== Target Control ==\r\n");
-        uart_cli_send("TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4> - Set target type\r\n");
-        uart_cli_send("                       LPC/LPC2 = LPC2xxx ARM7 (CRP@0x1FC)\r\n");
-        uart_cli_send("                       LPC17    = LPC Cortex-M family (CRP@0x2FC)\r\n");
-        uart_cli_send("TARGET BOOT0 [HIGH|LOW]  - Set BOOT0 pin (GP13)\r\n");
-        uart_cli_send("TARGET BOOT1 [HIGH|LOW]  - Set BOOT1 pin (GP14)\r\n");
-        uart_cli_send("TARGET BOOTLOADER [baud] [crystal_khz] - Enter bootloader\r\n");
-        uart_cli_send("                   (defaults: 115200 baud, 12000 kHz crystal)\r\n");
-        uart_cli_send("TARGET POWER [ON|OFF|CYCLE [ms]]  - Control target power (GP10/11/12)\r\n");
-        uart_cli_send("TARGET REBOOT [ms]     - Alias for TARGET POWER CYCLE [ms] (also TARGET POWER REBOOT)\r\n");
-        uart_cli_send("                   (drives the PSU output instead while the PSU is claimed)\r\n");
-        uart_cli_send("TARGET POWER [INT|EXT [AHIGH|ALOW]] - Set power group mode\r\n");
-        uart_cli_send("                   INT = GP10/11/12 ganged power source (default)\r\n");
-        uart_cli_send("                   EXT = GP10 supply, GP11 spare, GP12 crowbar gate\r\n");
-        uart_cli_send("TARGET CROWBAR [ON [AHIGH|ALOW] [PSU LOCAL|EXT]|OFF] - Flag a crowbar FET on GP12\r\n");
-        uart_cli_send("                   ON forces EXTERNAL + idles the gate, refuses INTERNAL (session-only)\r\n");
-        uart_cli_send("TARGET GLITCH TEST <V> [count]  - Basic power glitch test\r\n");
-        uart_cli_send("TARGET GLITCH SWEEP              - Voltage sweep (SRAM retention, ADC on GP26)\r\n");
-        uart_cli_send("TARGET GLITCH PAYLOAD [V] [n]    - Glitch with SRAM payload\r\n");
-        uart_cli_send("TARGET GLITCH BYPASS [attempts] [bytes] [voltage_mv] - RDP1 POR-glitch + flash dump; voltage_mv skips SWEEP [STM32F1/F4]\r\n");
-        uart_cli_send("TARGET GLITCH SHADOWBYPASS [attempts] [bytes] [voltage_mv] - RDP1 shadow-load glitch; voltage_mv = ADC-gated dip depth [STM32]\r\n");
-        uart_cli_send("TARGET GLITCH HALT [bytes]       - RDP1 flash dump via SWD+FPB (no glitch)\r\n");
-        uart_cli_send("TARGET GLITCH CLEANWAKE          - Control: SRAM-boot + STOP/wake, no debug, try flash read\r\n");
-        uart_cli_send("TARGET GLITCH SHADOWCHAR [n]     - Characterize POR power-up window (t_vdd..t_nrst) for shadow-load glitch\r\n");
-        uart_cli_send("TARGET GLITCH SHADOWTRACE [samples] [reps] [hold_nrst] - ADC1/GP27 shunt current trace of POR window (hold_nrst=1 holds core in reset to ID features)\r\n");
-        uart_cli_send("TARGET GLITCH LITERAL             - Literal payload test\r\n");
-        uart_cli_send("TARGET GLITCH REGDUMP             - Register dump payload\r\n");
-        uart_cli_send("TARGET GLITCH GLITCH_REGDUMP [n]  - Glitch + register dump\r\n");
-        uart_cli_send("TARGET GLITCH RESETTEST           - Reset/low-power disruption test\r\n");
-        uart_cli_send("TARGET GLITCH TIMING [name|0xADDR] [samples] [FLASH|BOOTLOADER]\r\n");
-        uart_cli_send("                                   - DWT cycle count + ADC shunt timing\r\n");
-        uart_cli_send("TARGET GLITCH I2CGATE [attempts] [mv] - Glitch boot-ROM RDP check during I2C cmd stretch [STM32F401]\r\n");
-        uart_cli_send("TARGET GLITCH I2CPROBE [samples] [us] - SWD-halt mid-stretch, read PC to map RDP-check timing [STM32F401]\r\n");
-        uart_cli_send("TARGET GLITCH I2CPULSE [n] [lo] [hi] [step] [w] - PIO ns-resolution rail-pulse sweep (ticks) [STM32F401]\r\n");
-        uart_cli_send("TARGET RESET           - Pulse reset now (bare = execute, default GP15 300ms active-low)\r\n");
-        uart_cli_send("TARGET RESET [PERIOD <ms>] [PIN <n>] [HIGH|LOW] [IDLE <FLOAT|HOLD>] - Configure only (then bare RESET to pulse)\r\n");
-        uart_cli_send("                         IDLE FLOAT=high-Z after pulse (TREF-safe default); HOLD=keep driving (reliable nRST on Nucleo)\r\n");
-        uart_cli_send("                   (defaults: 300ms, GP15, active low)\r\n");
-        uart_cli_send("TARGET RESPONSE        - Show response from target\r\n");
-        uart_cli_send("TARGET SEND <hex|\"text\"> - Send hex bytes or quoted text (appends \\r)\r\n");
-        uart_cli_send("                   Examples: 3F, 68656C6C6F, \"hello\"\r\n");
-        uart_cli_send("TARGET SYNC [baud] [crystal_khz] [reset_delay_ms] [retries] - Reset + bootloader\r\n");
-        uart_cli_send("                   (defaults: 115200, 12000, 500ms, 5 retries)\r\n");
-        uart_cli_send("TARGET TIMEOUT [<ms>]  - Get/set transparent bridge timeout (default: 50ms)\r\n");
-        uart_cli_send("TARGET TERM [<baud>] [<fmt>] [AUTO] - Interactive console (raw host<->target); Ctrl-] to exit\r\n");
-        uart_cli_send("                   (AUTO sends 0x7F autobaud sync on connect; optional baud sets rate)\r\n");
-        uart_cli_send("TARGET BAUD [<rate>]   - Get/set console baud (default: 115200)\r\n");
-        uart_cli_send("TARGET FORMAT [<fmt>]  - Get/set console line format, e.g. 8N1 8E1 7O2 (default: 8N1)\r\n");
-        uart_cli_send("TARGET BL GET          - Bootloader version + supported commands\r\n");
-        uart_cli_send("TARGET BL GV           - Get version + option bytes\r\n");
-        uart_cli_send("TARGET BL GID          - Chip product ID\r\n");
-        uart_cli_send("TARGET BL READ <addr> [count] - Read memory (default 256 bytes)\r\n");
-        uart_cli_send("TARGET BL WRITE <addr> <hex>  - Write memory (hex byte string)\r\n");
-        uart_cli_send("TARGET BL GO <addr>    - Jump to address\r\n");
-        uart_cli_send("TARGET BL ERASE <page|ALL WIPE> - Erase flash page or mass erase\r\n");
-        uart_cli_send("TARGET BL RU WIPE      - Readout unprotect (mass erase + remove RDP) [STM32]\r\n");
-        uart_cli_send("TARGET BL RP CONFIRM   - Readout protect (set RDP1) [STM32]\r\n");
-        uart_cli_send("TARGET BL UNLOCK       - Unlock destructive commands [LPC]\r\n");
-        uart_cli_send("TARGET BL CRP          - Read+decode CRP word at 0x1FC [LPC]\r\n");
-        uart_cli_send("TARGET I2C SCAN        - Scan I2C bus for bootloader (GP4=SCL/GP5=SDA) [STM32]\r\n");
-        uart_cli_send("TARGET I2C SYNC [addr7] - Scan then GET on found address [STM32]\r\n");
-        uart_cli_send("TARGET I2C GET [addr7] - Bootloader version + supported commands [STM32]\r\n");
-        uart_cli_send("TARGET I2C GV          - Get version + read-protect status [STM32]\r\n");
-        uart_cli_send("TARGET I2C GID [addr7] - Chip product ID [STM32]\r\n");
-        uart_cli_send("TARGET I2C READ <addr> <len> [addr7] - Read memory (len 1..256) [STM32]\r\n");
-        uart_cli_send("TARGET I2C WRITE <addr> <hex>        - Write memory (hex bytes, max 256) [STM32]\r\n");
-        uart_cli_send("TARGET I2C GO <addr>   - Jump to address [STM32]\r\n");
-        uart_cli_send("TARGET I2C PROBE <cmd_hex> - Send arbitrary bootloader command byte [STM32]\r\n");
-        uart_cli_send("TARGET I2C ERASE ALL WIPE - Mass erase flash (destructive) [STM32]\r\n");
-        uart_cli_send("TARGET I2C RU WIPE     - Readout unprotect (mass erase + remove RDP) [STM32]\r\n");
-        uart_cli_send("TARGET I2C RP CONFIRM  - Readout protect (set RDP1) [STM32]\r\n");
+        uart_cli_send("== JTAG Debug Interface (TCK=17, TMS=18, TDI=19, TDO=20, RTCK=21, TRST=15) ==\r\n");
+        uart_cli_send("JTAG ABORT             - Clear DP sticky error flags\r\n");
+        uart_cli_send("JTAG APREAD <ap> <reg> - Read an AP register (ADIv6 full address)\r\n");
+        uart_cli_send("JTAG CTRLSTAT          - Read DP CTRL/STAT (power/sticky status)\r\n");
+        uart_cli_send("JTAG DEVICEEN [ap]     - Read MEM-AP CSW + DeviceEn bit6\r\n");
+        uart_cli_send("JTAG DPINIT            - ADIv6 JTAG-DP bring-up + debug power request\r\n");
+        uart_cli_send("JTAG DPRAW             - Diagnostic: raw DPACC DPIDR scans (ack+data)\r\n");
+        uart_cli_send("JTAG DR <value> [bits] - Shift data register (default 32 bits)\r\n");
+        uart_cli_send("JTAG IDCODE            - Read device IDCODE\r\n");
+        uart_cli_send("JTAG IR <value> [bits] - Shift instruction register (default 4 bits)\r\n");
+        uart_cli_send("JTAG MEMDUMP <addr> <nwords> [ap] - Block-read memory via MEM-AP\r\n");
+        uart_cli_send("JTAG MEMREAD <addr>[ap]- Read a 32-bit word via MEM-AP\r\n");
+        uart_cli_send("JTAG MEMWRITE <addr> <val> [ap] - Write a 32-bit word via MEM-AP\r\n");
+        uart_cli_send("JTAG PROBE             - DPINIT + find root ROM table + walk/ID CoreSight parts\r\n");
+        uart_cli_send("JTAG RESET             - Reset TAP state machine\r\n");
+        uart_cli_send("JTAG SCAN              - Scan chain for devices\r\n");
+        uart_cli_send("JTAG TEST              - Diagnostic: print pinmap + RTCK state, exercise IR/DR shift\r\n");
         uart_cli_send("\r\n");
-        uart_cli_send("== Trigger Configuration ==\r\n");
-        uart_cli_send("TRIGGER [NONE|GPIO|UART|I2C] - Configure/show trigger\r\n");
-        uart_cli_send("TRIGGER GPIO <RISING|FALLING> - GPIO trigger on GP3\r\n");
-        uart_cli_send("TRIGGER NONE           - Disable trigger\r\n");
-        uart_cli_send("TRIGGER UART <byte> [TX|RX] - UART byte trigger (TX=Raiden TX, RX=Raiden RX)\r\n");
-        uart_cli_send("TRIGGER I2C [cmd_hex] [CMDACK|POSTACK|CSACK|STOP] - Fire std glitch (GP2/GP7) on a\r\n");
-        uart_cli_send("                         bit-banged I2C bootloader command (cmd 0/omit=any); anchor on the\r\n");
-        uart_cli_send("                         cmd-byte ACK (default), post-ACK, checksum ACK, or after STOP [STM32]\r\n");
-        uart_cli_send("\r\n");
-        uart_cli_send("== ADC ==\r\n");
-        uart_cli_send("ADC                    - Read both: ADC0/GP26 (target VDD) + ADC1/GP27 (shunt)\r\n");
-        uart_cli_send("ADC 0                  - Read ADC0/GP26 only (target VDD monitor)\r\n");
-        uart_cli_send("ADC 1                  - Read ADC1/GP27 only (shunt current monitor)\r\n");
-        uart_cli_send("\r\n");
-        uart_cli_send("== ADC Trace (GP27/ADC1 shunt current) ==\r\n");
-        uart_cli_send("TRACE                  - Show trace status\r\n");
-        uart_cli_send("TRACE [samples] [pre%] - Start ADC trace (~2us/sample, default 4096/50%)\r\n");
-        uart_cli_send("TRACE ARM              - Arm trace (trigger only, no glitch)\r\n");
-        uart_cli_send("TRACE STATUS           - Check trace state (IDLE/RUNNING/COMPLETE)\r\n");
-        uart_cli_send("TRACE DUMP             - Dump raw ADC samples (hex)\r\n");
-        uart_cli_send("TRACE RATE <clkdiv>    - Set ADC rate (0=2us, 50=100us, 500=1ms/sample)\r\n");
-        uart_cli_send("TRACE RESET            - Discard trace and reset to IDLE\r\n");
-        uart_cli_send("  Usage: TRIGGER UART 79 → TRACE 4096 50 → ARM TRACE → (trigger event)\r\n");
-        uart_cli_send("         TRACE STATUS → TRACE DUMP → ARM OFF\r\n");
-        uart_cli_send("\r\n");
-        uart_cli_send("== External PSU (TENMA 72-2540 / Korad) ==\r\n");
-        uart_cli_send("PSU VOLT <mV>          - Set output voltage (0-30000 mV)\r\n");
-        uart_cli_send("PSU CURR <mA>          - Set current limit (0-5000 mA)\r\n");
-        uart_cli_send("PSU ON | OFF           - Enable / disable output\r\n");
-        uart_cli_send("PSU STATUS             - Read Vset/Iset (configured) + Vout/Iout + CV/CC + output state\r\n");
-        uart_cli_send("PSU ID                 - Identify the PSU (connectivity check)\r\n");
-        uart_cli_send("PSU BAUD [rate]        - Show/set PSU UART baud (default 9600; 1200-921600)\r\n");
-        uart_cli_send("PSU RELEASE            - Return GP10/11 to the target power group\r\n");
-        uart_cli_send("  UART1 on GP10/GP11 @ 9600 8N1 default (PSU BAUD to change; needs a MAX3232 on the DB9).\r\n");
-        uart_cli_send("  While claimed the PSU is the target supply: TARGET POWER ON/OFF/CYCLE and the\r\n");
-        uart_cli_send("  auto power-on drive its output; TARGET POWER INT is refused (needs GP10/11);\r\n");
-        uart_cli_send("  TARGET POWER EXT + the GP12 crowbar gate stay usable alongside the PSU.\r\n");
-        uart_cli_send("\r\n");
-        uart_cli_send("== XY Platform (Grbl) ==\r\n");
-        uart_cli_send("GRBL SEND <gcode>      - Send raw G-code command\r\n");
-        uart_cli_send("GRBL UNLOCK            - Unlock alarm (enable movement without homing)\r\n");
-        uart_cli_send("GRBL SET HOME          - Set current position as home (0,0,0)\r\n");
-        uart_cli_send("GRBL HOME              - Move to home position (0,0)\r\n");
-        uart_cli_send("GRBL AUTOHOME          - Auto-home the XY platform (limit switches)\r\n");
-        uart_cli_send("GRBL MOVE <X> <Y> [F]  - Move to absolute position (mm, feedrate mm/min)\r\n");
-        uart_cli_send("GRBL STEP <DX> <DY> [F]- Move relative distance (mm, feedrate mm/min)\r\n");
-        uart_cli_send("GRBL POS               - Get current XYZ position\r\n");
-        uart_cli_send("GRBL RESET             - Soft reset Grbl controller\r\n");
-        uart_cli_send("GRBL TEST              - Test UART loopback\r\n");
-        uart_cli_send("GRBL DEBUG             - Debug RX FIFO status\r\n");
-        uart_cli_send("  -- Z axis (setup only; separate from XY, not used in sweeps) --\r\n");
-        uart_cli_send("GRBL Z MOVE <Z> [F]    - Move Z to absolute position (mm, feedrate mm/min)\r\n");
-        uart_cli_send("GRBL Z STEP <DZ> [F]   - Move Z relative distance (mm, feedrate mm/min)\r\n");
-        uart_cli_send("GRBL Z POS             - Get current Z (and XY) position\r\n");
-        uart_cli_send("GRBL Z ZERO            - Set current Z as zero (G92 Z0; XY origin untouched)\r\n");
+        uart_cli_send("== Persistent Config ==\r\n");
+        uart_cli_send("CONFIG                    - Dump live settings as a replayable recipe\r\n");
+        uart_cli_send("CONFIG RESTORE            - Reload the saved settings (live, no reboot)\r\n");
+        uart_cli_send("CONFIG SAVE               - Persist live settings as the power-on defaults\r\n");
+        uart_cli_send("CONFIG WIPE               - Reset to defaults, keep the board name\r\n");
+        uart_cli_send("CONFIG WIPEALL            - Reset to defaults AND clear the board name\r\n");
+        uart_cli_send("                            (alias + glitch params + crowbar; survives make flash)\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== SWD Debug Interface (GP17=SWCLK, GP18=SWDIO) ==\r\n");
         uart_cli_send("SWD                    - Show full SWD command list\r\n");
+        uart_cli_send("SWD BPTEST             - FPB breakpoint self-test (BKPT + DWT PC-match + ROM timing)\r\n");
         uart_cli_send("SWD CONNECT[RST]       - Connect to target [under reset]\r\n");
         uart_cli_send("SWD FILL <addr> <val> [n] - Fill memory with pattern\r\n");
         uart_cli_send("SWD HALT / RESUME      - Halt / resume target core\r\n");
@@ -827,31 +762,108 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("SWD REGS               - Read core registers\r\n");
         uart_cli_send("SWD RESET [ms|HOLD|RELEASE] - Target reset via nRST (default 100ms)\r\n");
         uart_cli_send("SWD SETREG <reg> <val> - Write core register\r\n");
+        uart_cli_send("SWD SNAPSHOT [addr] [len] - Diffable core/SCB/peripheral + SRAM capture (def 0x20000000/256)\r\n");
         uart_cli_send("SWD SPEED [us]         - Get/set clock delay (0=max, def 1)\r\n");
         uart_cli_send("SWD WRITE <addr|region> <val> - Write memory (auto-verify)\r\n");
         uart_cli_send("\r\n");
-        uart_cli_send("== JTAG Debug Interface (TCK=17, TMS=18, TDI=19, TDO=20, RTCK=21, TRST=15) ==\r\n");
-        uart_cli_send("JTAG RESET             - Reset TAP state machine\r\n");
-        uart_cli_send("JTAG IDCODE            - Read device IDCODE\r\n");
-        uart_cli_send("JTAG SCAN              - Scan chain for devices\r\n");
-        uart_cli_send("JTAG IR <value> [bits] - Shift instruction register (default 4 bits)\r\n");
-        uart_cli_send("JTAG DR <value> [bits] - Shift data register (default 32 bits)\r\n");
-        uart_cli_send("JTAG DPINIT            - ADIv6 JTAG-DP bring-up + debug power request\r\n");
-        uart_cli_send("JTAG PROBE             - DPINIT + find root ROM table + walk/ID CoreSight parts\r\n");
-        uart_cli_send("JTAG CTRLSTAT          - Read DP CTRL/STAT (power/sticky status)\r\n");
-        uart_cli_send("JTAG ABORT             - Clear DP sticky error flags\r\n");
-        uart_cli_send("JTAG DEVICEEN [ap]     - Read MEM-AP CSW + DeviceEn bit6\r\n");
-        uart_cli_send("JTAG APREAD <ap> <reg> - Read an AP register (ADIv6 full address)\r\n");
-        uart_cli_send("JTAG MEMREAD <addr>[ap]- Read a 32-bit word via MEM-AP\r\n");
-        uart_cli_send("JTAG MEMWRITE <addr> <val> [ap] - Write a 32-bit word via MEM-AP\r\n");
-        uart_cli_send("JTAG MEMDUMP <addr> <nwords> [ap] - Block-read memory via MEM-AP\r\n");
-        uart_cli_send("JTAG DPRAW             - Diagnostic: raw DPACC DPIDR scans (ack+data)\r\n");
+        uart_cli_send("== Target Control ==\r\n");
+        uart_cli_send("TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4> - Set target type\r\n");
+        uart_cli_send("                       LPC/LPC2 = LPC2xxx ARM7 (CRP@0x1FC)\r\n");
+        uart_cli_send("                       LPC17    = LPC Cortex-M family (CRP@0x2FC)\r\n");
+        uart_cli_send("TARGET BAUD [<rate>]   - Get/set console baud (default: 115200)\r\n");
+        uart_cli_send("TARGET BL CRP          - Read+decode CRP word at 0x1FC [LPC]\r\n");
+        uart_cli_send("TARGET BL ERASE <page|ALL WIPE> - Erase flash page or mass erase\r\n");
+        uart_cli_send("TARGET BL GET          - Bootloader version + supported commands\r\n");
+        uart_cli_send("TARGET BL GID          - Chip product ID\r\n");
+        uart_cli_send("TARGET BL GO <addr>    - Jump to address\r\n");
+        uart_cli_send("TARGET BL GV           - Get version + option bytes\r\n");
+        uart_cli_send("TARGET BL READ <addr> [count] - Read memory (default 256 bytes)\r\n");
+        uart_cli_send("TARGET BL RP CONFIRM   - Readout protect (set RDP1) [STM32]\r\n");
+        uart_cli_send("TARGET BL RU WIPE      - Readout unprotect (mass erase + remove RDP) [STM32]\r\n");
+        uart_cli_send("TARGET BL UNLOCK       - Unlock destructive commands [LPC]\r\n");
+        uart_cli_send("TARGET BL WRITE <addr> <hex>  - Write memory (hex byte string)\r\n");
+        uart_cli_send("TARGET BOOT0 [HIGH|LOW]  - Set BOOT0 pin (GP13)\r\n");
+        uart_cli_send("TARGET BOOT1 [HIGH|LOW]  - Set BOOT1 pin (GP14)\r\n");
+        uart_cli_send("TARGET BOOTLOADER [baud] [crystal_khz] - Enter bootloader\r\n");
+        uart_cli_send("                   (defaults: 115200 baud, 12000 kHz crystal)\r\n");
+        uart_cli_send("TARGET CROWBAR [ON [AHIGH|ALOW] [PSU LOCAL|EXT]|OFF] - Flag a crowbar FET on GP12\r\n");
+        uart_cli_send("                   ON forces EXTERNAL + idles the gate, refuses INTERNAL (session-only)\r\n");
+        uart_cli_send("TARGET FORMAT [<fmt>]  - Get/set console line format, e.g. 8N1 8E1 7O2 (default: 8N1)\r\n");
+        uart_cli_send("TARGET GLITCH BYPASS [attempts] [bytes] [voltage_mv] - RDP1 POR-glitch + flash dump; voltage_mv skips SWEEP [STM32F1/F4]\r\n");
+        uart_cli_send("TARGET GLITCH CLEANWAKE          - Control: SRAM-boot + STOP/wake, no debug, try flash read\r\n");
+        uart_cli_send("TARGET GLITCH GLITCH_REGDUMP [n]  - Glitch + register dump\r\n");
+        uart_cli_send("TARGET GLITCH HALT [bytes]       - RDP1 flash dump via SWD+FPB (no glitch)\r\n");
+        uart_cli_send("TARGET GLITCH I2CGATE [attempts] [mv] - Glitch boot-ROM RDP check during I2C cmd stretch [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH I2CPROBE [samples] [us] - SWD-halt mid-stretch, read PC to map RDP-check timing [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH I2CPULSE [n] [lo] [hi] [step] [w] - PIO ns-resolution rail-pulse sweep (ticks) [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH LITERAL             - Literal payload test\r\n");
+        uart_cli_send("TARGET GLITCH PAYLOAD [V] [n]    - Glitch with SRAM payload\r\n");
+        uart_cli_send("TARGET GLITCH REGDUMP             - Register dump payload\r\n");
+        uart_cli_send("TARGET GLITCH RESETTEST           - Reset/low-power disruption test\r\n");
+        uart_cli_send("TARGET GLITCH SHADOWBYPASS [attempts] [bytes] [voltage_mv] - RDP1 shadow-load glitch; voltage_mv = ADC-gated dip depth [STM32]\r\n");
+        uart_cli_send("TARGET GLITCH SHADOWCHAR [n]     - Characterize POR power-up window (t_vdd..t_nrst) for shadow-load glitch\r\n");
+        uart_cli_send("TARGET GLITCH SHADOWTRACE [samples] [reps] [hold_nrst] - ADC1/GP27 shunt current trace of POR window (hold_nrst=1 holds core in reset to ID features)\r\n");
+        uart_cli_send("TARGET GLITCH SWEEP              - Voltage sweep (SRAM retention, ADC on GP26)\r\n");
+        uart_cli_send("TARGET GLITCH TEST <V> [count]  - Basic power glitch test\r\n");
+        uart_cli_send("TARGET GLITCH TIMING [name|0xADDR] [samples] [FLASH|BOOTLOADER]\r\n");
+        uart_cli_send("                                   - DWT cycle count + ADC shunt timing\r\n");
+        uart_cli_send("TARGET I2C ERASE ALL WIPE - Mass erase flash (destructive) [STM32]\r\n");
+        uart_cli_send("TARGET I2C GET [addr7] - Bootloader version + supported commands [STM32]\r\n");
+        uart_cli_send("TARGET I2C GID [addr7] - Chip product ID [STM32]\r\n");
+        uart_cli_send("TARGET I2C GO <addr>   - Jump to address [STM32]\r\n");
+        uart_cli_send("TARGET I2C GV          - Get version + read-protect status [STM32]\r\n");
+        uart_cli_send("TARGET I2C PROBE <cmd_hex> - Send arbitrary bootloader command byte [STM32]\r\n");
+        uart_cli_send("TARGET I2C READ <addr> <len> [addr7] - Read memory (len 1..256) [STM32]\r\n");
+        uart_cli_send("TARGET I2C RP CONFIRM  - Readout protect (set RDP1) [STM32]\r\n");
+        uart_cli_send("TARGET I2C RU WIPE     - Readout unprotect (mass erase + remove RDP) [STM32]\r\n");
+        uart_cli_send("TARGET I2C SCAN        - Scan I2C bus for bootloader (GP4=SCL/GP5=SDA) [STM32]\r\n");
+        uart_cli_send("TARGET I2C SYNC [addr7] - Scan then GET on found address [STM32]\r\n");
+        uart_cli_send("TARGET I2C WRITE <addr> <hex>        - Write memory (hex bytes, max 256) [STM32]\r\n");
+        uart_cli_send("TARGET POWER [INT|EXT [AHIGH|ALOW]] - Set power group mode\r\n");
+        uart_cli_send("                   INT = GP10/11/12 ganged power source (default)\r\n");
+        uart_cli_send("                   EXT = GP10 supply, GP11 spare, GP12 crowbar gate\r\n");
+        uart_cli_send("TARGET POWER [ON|OFF|CYCLE [ms]]  - Control target power (GP10/11/12)\r\n");
+        uart_cli_send("TARGET REBOOT [ms]     - Alias for TARGET POWER CYCLE [ms] (also TARGET POWER REBOOT)\r\n");
+        uart_cli_send("                   (drives the PSU output instead while the PSU is claimed)\r\n");
+        uart_cli_send("TARGET RESET           - Pulse reset now (bare = execute, default GP15 300ms active-low)\r\n");
+        uart_cli_send("TARGET RESET [PERIOD <ms>] [PIN <n>] [HIGH|LOW] [IDLE <FLOAT|HOLD>] - Configure only (then bare RESET to pulse)\r\n");
+        uart_cli_send("                         IDLE FLOAT=high-Z after pulse (TREF-safe default); HOLD=keep driving (reliable nRST on Nucleo)\r\n");
+        uart_cli_send("                   (defaults: 300ms, GP15, active low)\r\n");
+        uart_cli_send("TARGET RESPONSE        - Show response from target\r\n");
+        uart_cli_send("TARGET SEND <hex|\"text\"> - Send hex bytes or quoted text (appends \\r)\r\n");
+        uart_cli_send("                   Examples: 3F, 68656C6C6F, \"hello\"\r\n");
+        uart_cli_send("TARGET SYNC [baud] [crystal_khz] [reset_delay_ms] [retries] - Reset + bootloader\r\n");
+        uart_cli_send("                   (defaults: 115200, 12000, 500ms, 5 retries)\r\n");
+        uart_cli_send("TARGET TERM [<baud>] [<fmt>] [AUTO] - Interactive console (raw host<->target); Ctrl-] to exit\r\n");
+        uart_cli_send("                   (AUTO sends 0x7F autobaud sync on connect; optional baud sets rate)\r\n");
+        uart_cli_send("TARGET TIMEOUT [<ms>]  - Get/set transparent bridge timeout (default: 50ms)\r\n");
         uart_cli_send("\r\n");
-        uart_cli_send("== General ==\r\n");
-        uart_cli_send("VERSION                - Show firmware version and features\r\n");
-        uart_cli_send("STATUS                 - Show current configuration and state\r\n");
-        uart_cli_send("REBOOT                 - Reboot Raiden Pico\r\n");
-        uart_cli_send("PINS                   - Show GPIO pin assignments\r\n");
+        uart_cli_send("== Trigger Configuration ==\r\n");
+        uart_cli_send("TRIGGER [NONE|GPIO|UART|I2C] - Configure/show trigger\r\n");
+        uart_cli_send("TRIGGER GPIO <RISING|FALLING> - GPIO trigger on GP3\r\n");
+        uart_cli_send("TRIGGER I2C [cmd_hex] [CMDACK|POSTACK|CSACK|STOP] - Fire std glitch (GP2/GP7) on a\r\n");
+        uart_cli_send("                         bit-banged I2C bootloader command (cmd 0/omit=any); anchor on the\r\n");
+        uart_cli_send("                         cmd-byte ACK (default), post-ACK, checksum ACK, or after STOP [STM32]\r\n");
+        uart_cli_send("TRIGGER NONE           - Disable trigger\r\n");
+        uart_cli_send("TRIGGER UART <byte> [TX|RX] - UART byte trigger (TX=Raiden TX, RX=Raiden RX)\r\n");
+        uart_cli_send("\r\n");
+        uart_cli_send("== XY Platform (Grbl) ==\r\n");
+        uart_cli_send("GRBL AUTOHOME          - Auto-home the XY platform (limit switches)\r\n");
+        uart_cli_send("GRBL DEBUG             - Debug RX FIFO status\r\n");
+        uart_cli_send("GRBL HOME              - Move to home position (0,0)\r\n");
+        uart_cli_send("GRBL MOVE <X> <Y> [F]  - Move to absolute position (mm, feedrate mm/min)\r\n");
+        uart_cli_send("GRBL POS               - Get current XYZ position\r\n");
+        uart_cli_send("GRBL RESET             - Soft reset Grbl controller\r\n");
+        uart_cli_send("GRBL SEND <gcode>      - Send raw G-code command\r\n");
+        uart_cli_send("GRBL SET HOME          - Set current position as home (0,0,0)\r\n");
+        uart_cli_send("GRBL STEP <DX> <DY> [F]- Move relative distance (mm, feedrate mm/min)\r\n");
+        uart_cli_send("GRBL TEST              - Test UART loopback\r\n");
+        uart_cli_send("GRBL UNLOCK            - Unlock alarm (enable movement without homing)\r\n");
+        uart_cli_send("  -- Z axis (setup only; separate from XY, not used in sweeps) --\r\n");
+        uart_cli_send("GRBL Z MOVE <Z> [F]    - Move Z to absolute position (mm, feedrate mm/min)\r\n");
+        uart_cli_send("GRBL Z POS             - Get current Z (and XY) position\r\n");
+        uart_cli_send("GRBL Z STEP <DZ> [F]   - Move Z relative distance (mm, feedrate mm/min)\r\n");
+        uart_cli_send("GRBL Z ZERO            - Set current Z as zero (G92 Z0; XY origin untouched)\r\n");
         uart_cli_send("\r\n");
 
     } else if (strcmp(parts->parts[0], "VERSION") == 0) {
@@ -987,12 +999,16 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_printf("Chip ID:      0x%08x\r\n", chip_id);
         uart_cli_printf("Revision:     0x%08x\r\n", revision);
         {
-            char usb_serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
-            pico_get_unique_board_id_string(usb_serial, sizeof(usb_serial));
+            const char *usb_serial = board_config_serial();
             const char *a = board_config_alias();
             uart_cli_printf("USB Alias:    %s\r\n", a[0] ? a : "(unset)");
-            uart_cli_printf("USB Mfr/Prod: Raiden Pico / %s\r\n", a[0] ? a : "unnamed");
+            uart_cli_printf("USB Mfr/Prod: %s / %s\r\n", RAIDEN_USB_MANUFACTURER, a[0] ? a : "unnamed");
             uart_cli_printf("USB Serial:   %s\r\n", usb_serial);
+            if (a[0]) {
+                uart_cli_printf("USB Device:   /dev/%s\r\n", a);
+            } else {
+                uart_cli_printf("USB Device:   /dev/serial/by-id/usb-Raiden_Pico_%s-if00\r\n", usb_serial);
+            }
         }
         uart_cli_printf("API Mode:     %s\r\n", api_mode ? "ON" : "OFF");
         uart_cli_send("\r\n");
@@ -1216,11 +1232,11 @@ void command_parser_execute(cmd_parts_t *parts) {
             }
             const char *now = board_config_alias();
             if (now[0]) {
-                uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: Raiden Pico / %s)\r\n", now, now);
-                uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_<serial>-if00\r\n", now);
+                uart_cli_printf("OK: alias saved as '%s' — reboot to apply (USB: %s / %s)\r\n", now, RAIDEN_USB_MANUFACTURER, now);
+                uart_cli_printf("     by-id: /dev/serial/by-id/usb-Raiden_Pico_%s_%s-if00\r\n", now, board_config_serial());
                 uart_cli_printf("     With the udev rule installed, also: /dev/%s\r\n", now);
             } else {
-                uart_cli_send("OK: alias cleared — reboot to apply (USB: Raiden Pico, unnamed)\r\n");
+                uart_cli_printf("OK: alias cleared — reboot to apply (USB: %s, unnamed)\r\n", RAIDEN_USB_MANUFACTURER);
             }
         } else if (parts->count != 3) {
             uart_cli_send("ERROR: Usage: SET <PAUSE|WIDTH|GAP|COUNT|VMIN> <value>\r\n");
@@ -1320,9 +1336,9 @@ void command_parser_execute(cmd_parts_t *parts) {
             } else if (strcmp(parts->parts[1], "NAME") == 0) {
                 const char *a = board_config_alias();
                 if (a[0]) {
-                    uart_cli_printf("%s  (USB: Raiden Pico / %s)\r\n", a, a);
+                    uart_cli_printf("%s  (USB: %s / %s)\r\n", a, RAIDEN_USB_MANUFACTURER, a);
                 } else {
-                    uart_cli_send("(unset)  (USB: Raiden Pico)\r\n");
+                    uart_cli_printf("(unset)  (USB: %s)\r\n", RAIDEN_USB_MANUFACTURER);
                 }
             } else {
                 api_error_printf("ERROR: Unknown variable '%s' (use PAUSE/WIDTH/GAP/COUNT/VMIN/NAME)\r\n", parts->parts[1]);

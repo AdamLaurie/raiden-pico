@@ -77,3 +77,6 @@ blocked-session.txt
 
 # Parked per-board config recipes for make flash recovery (scripts/flash.sh)
 .raiden-recipes/
+
+# Session board pin (.claude/skills/bench) — which board this session is locked to
+.raiden-bench

@@ -6,7 +6,6 @@
 #include "config.h"
 #include "board_config.h"
 #include "command_parser.h"
-#include "pico/unique_id.h"
 #include <stdio.h>
 
 // Forward declarations for UART modules
@@ -72,12 +71,18 @@ int main() {
     // Compact boot banner: version + a reduced status (which board is this, and
     // the current glitch config). Keeps multi-bench sessions legible.
     {
-        char serial[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
-        pico_get_unique_board_id_string(serial, sizeof(serial));
+        const char *serial = board_config_serial();
         const char *alias = board_config_alias();
         glitch_config_t *gc = glitch_get_config();
         printf("\n%s\n", command_parser_version());
-        printf("Board:  %s  [%s]\n", alias[0] ? alias : "(unnamed)", serial);
+        if (alias[0]) {
+            // /dev/<alias> is the udev symlink the host rule creates from the
+            // alias (the USB product string) — so a named board prints where it
+            // appears on the host, not just its hex serial.
+            printf("Board:  %s  [%s]  /dev/%s\n", alias, serial, alias);
+        } else {
+            printf("Board:  (unnamed)  [%s]\n", serial);
+        }
         printf("Glitch: PAUSE=%u WIDTH=%u GAP=%u COUNT=%u VMIN=%umV\n",
                gc->pause_cycles, gc->width_cycles, gc->gap_cycles, gc->count, gc->vmin_mv);
         printf("Ready - type HELP\n\n");

@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "board_config.h"
+#include "version.h"
 
 #ifndef USBD_VID
 #define USBD_VID (0x2E8A) // Raspberry Pi
@@ -48,8 +49,11 @@
 // string surgery. lsusb shows the "Raiden Pico" manufacturer on every board,
 // aliased or not. VID/PID are unchanged (2e8a:0009), so host drivers / picotool
 // are unaffected.
+// Brand + firmware version (from version.h), so the version shows in lsusb and
+// the by-id path as an update reminder. udev derives ID_VENDOR from this; the
+// /dev/<alias> symlink is from the product string (alias) and stays stable.
 #ifndef USBD_MANUFACTURER
-#define USBD_MANUFACTURER "Raiden Pico"
+#define USBD_MANUFACTURER RAIDEN_USB_MANUFACTURER
 #endif
 
 // Product string when NO alias is set. With an alias, the product IS the alias
@@ -109,7 +113,7 @@ static const tusb_desc_device_t usbd_desc_device = {
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor = USBD_VID,
     .idProduct = USBD_PID,
-    .bcdDevice = 0x0100,
+    .bcdDevice = RAIDEN_FW_BCD,   // firmware version in BCD (lsusb -v: "bcdDevice")
     .iManufacturer = USBD_STR_MANUF,
     .iProduct = USBD_STR_PRODUCT,
     .iSerialNumber = USBD_STR_SERIAL,
@@ -166,9 +170,12 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, __unused uint16_t langid
 #endif
     static uint16_t desc_str[USBD_DESC_STR_MAX];
 
-    // Assign the SN using the unique flash id
+    // Assign the SN from the shared board serial (board_config_serial) so the
+    // iSerial descriptor, the by-id port and the CLI all agree. The descriptor
+    // table holds a compile-time pointer to usbd_serial_str, so copy into it
+    // once rather than re-deriving the chip id here.
     if (!usbd_serial_str[0]) {
-        pico_get_unique_board_id_string(usbd_serial_str, sizeof(usbd_serial_str));
+        snprintf(usbd_serial_str, sizeof(usbd_serial_str), "%s", board_config_serial());
     }
 
     // Build the product string once from the persistent alias: the bare alias
