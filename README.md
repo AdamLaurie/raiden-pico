@@ -472,10 +472,42 @@ Single-run traces contain large periodic current dips (~every 4-5 seconds) unrel
 
 Raiden Pico includes built-in support for entering bootloader mode on common microcontrollers.
 
-**`TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4>`** - Set target microcontroller type
+**`TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4|NRF52840>`** - Set target microcontroller type
 - Configures bootloader entry protocol
 - `LPC` - NXP LPC series (ISP protocol)
 - `STM32` - STMicroelectronics STM32 series
+- `NRF52840` - Nordic nRF52840, APPROTECT debug-unlock glitch target (SWD + DEC1 crowbar; see below)
+
+#### nRF52840 — APPROTECT glitch (`TARGET NRF…`, `TARGET GLITCH APPROTECT…`)
+
+The nRF52840's APPROTECT (debug readback protection) is bypassed with a voltage
+fault on the **DEC1** core-regulator rail (~1.3 V), *not* main VDD. The crowbar
+MOSFET across DEC1 is driven by the **EXTERNAL-power-mode crowbar gate on GP12**
+(the same gate flagged by `TARGET CROWBAR`); the nRF glitch paths switch the
+firmware into EXTERNAL power mode automatically so each shot fires GP12 in step
+with the glitch waveform (polarity-aware — defaults to active-HIGH for a low-side
+N-FET). SWD is the standard bit-banged interface on **GP17/GP18, nRST GP15**.
+Once unlocked, flash and RAM are read back over SWD.
+
+Attack model follows LimitedResults' "nRF52 Debug Resurrection" and
+atc1441/ESP32_nRF52_SWD. Lock state is confirmed by a real AHB-AP FICR read (the
+CTRL-AP `APPROTECTSTATUS` bit is unreliable on nRF52), and every sweep pre-flights
+that the part is actually locked before running.
+
+- **`TARGET NRF INFO`** — connect, report APPROTECT lock state, and (if open) FICR/UICR.
+- **`TARGET NRF STATUS`** — quick DPIDR + APPROTECT probe.
+- **`TARGET NRF DUMP [addr] [bytes]`** — SWD memory hex dump (needs an unlocked part; default 256 B @ 0).
+- **`TARGET NRF RESET`** — soft reset via CTRL-AP.
+- **`TARGET NRF SHOT [delay_us] [width_cyc]`** — one power-cycle crowbar shot, no probe; GP22 pulses as the scope trigger (probe DEC1).
+- **`TARGET NRF SHOTRST [delay_us] [width_cyc] [hold_us]`** — one warm-nRST crowbar shot; trigger the scope on the GP15 release edge.
+- **`TARGET NRF ERASE`** — CTRL-AP `ERASEALL` mass-erase + recover (destructive; re-opens a recoverable part).
+- **`TARGET GLITCH APPROTECT [d0 d1 dstep] [w0 w1 wstep] [off settle tries]`** — 2D delay×width sweep, **power-cycle** entry (drops the switched supply each attempt). Widths are clamped to the ~67 ns–3 µs safe band (a longer pulse risks latching a mass-erase). All args positional; omit `tries` for one full grid pass.
+- **`TARGET GLITCH APPROTECTRST […] [reset_hold_us settle tries]`** — same sweep but **warm reboot via nRST (GP15)**, VDD stays up; delay is measured from the reset-release edge (de-jittered, no rail ramp).
+- **`TARGET GLITCH APPROTECTCAP […]`** — same as `APPROTECTRST` but reboots via **CTRL-AP over SWD**, needing no physical nRST pad.
+
+> ⚠️ The glitch verbs put the board in EXTERNAL power mode and fire the GP12
+> crowbar. Confirm your DEC1 crowbar wiring (and that the nRF's supply is the
+> GP10-switched rail for the power-cycle variant) before running them.
 
 **`TARGET BOOTLOADER [baud] [crystal_khz]`** - Enter bootloader
 - Initialize target UART and enter bootloader mode

@@ -1342,17 +1342,17 @@ bool swd_stm32_set_rdp(const stm32_target_info_t *info, uint8_t level) {
 
     // F1/F3: power cycle to apply option byte changes and reload shadow registers
     if (info->flash_optr == 0x4002201C) {
-        extern void target_power_off(void);
-        extern void target_power_on(void);
+        extern void target_power_off(bool silent);
+        extern void target_power_on(bool silent);
 
         printf("[SWD] F1: power cycling to apply option bytes...\r\n");
         swd_deinit();
         connected = false;
         ahb_initialized = false;
 
-        target_power_off();
+        target_power_off(false);
         sleep_ms(100);
-        target_power_on();
+        target_power_on(false);
         if (level == 0) {
             printf("[SWD] F1: waiting for mass erase...\r\n");
             sleep_ms(5000);

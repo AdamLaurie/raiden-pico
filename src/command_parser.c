@@ -6,6 +6,7 @@
 #include "target_uart.h"
 #include "i2c_bootloader.h"
 #include "lpc_target.h"
+#include "nrf_target.h"
 #include "grbl.h"
 #include "swd.h"
 #include "jtag.h"
@@ -538,9 +539,10 @@ void command_parser_execute(cmd_parts_t *parts) {
             }
         } else if (strcmp(parts->parts[0], "TARGET") == 0) {
             const char *target_subcmds[] = {"LPC", "LPC2", "LPC17", "STM32F1", "STM32F3", "STM32F4", "STM32L4",
+                                              "NRF52840", "NRF",
                                               "BOOT0", "BOOT1", "BOOTLOADER", "SYNC", "SEND", "RESPONSE", "RESET", "TIMEOUT", "POWER", "GLITCH", "BL", "I2C",
                                               "TERM", "BAUD", "FORMAT", "REBOOT", "CROWBAR"};
-            if (!match_and_replace(&parts->parts[1], target_subcmds, 24, "TARGET sub-command")) {
+            if (!match_and_replace(&parts->parts[1], target_subcmds, 26, "TARGET sub-command")) {
                 goto api_response;
             }
             // Alias: TARGET REBOOT [ms] == TARGET POWER CYCLE [ms] (rewritten here so
@@ -767,9 +769,10 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("SWD WRITE <addr|region> <val> - Write memory (auto-verify)\r\n");
         uart_cli_send("\r\n");
         uart_cli_send("== Target Control ==\r\n");
-        uart_cli_send("TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4> - Set target type\r\n");
+        uart_cli_send("TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4|NRF52840> - Set target type\r\n");
         uart_cli_send("                       LPC/LPC2 = LPC2xxx ARM7 (CRP@0x1FC)\r\n");
         uart_cli_send("                       LPC17    = LPC Cortex-M family (CRP@0x2FC)\r\n");
+        uart_cli_send("                       NRF52840 = Nordic nRF52840, APPROTECT glitch (SWD GP17/18, DEC1 crowbar GP12)\r\n");
         uart_cli_send("TARGET BAUD [<rate>]   - Get/set console baud (default: 115200)\r\n");
         uart_cli_send("TARGET BL CRP          - Read+decode CRP word at 0x1FC [LPC]\r\n");
         uart_cli_send("TARGET BL ERASE <page|ALL WIPE> - Erase flash page or mass erase\r\n");
@@ -789,6 +792,9 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("TARGET CROWBAR [ON [AHIGH|ALOW] [PSU LOCAL|EXT]|OFF] - Flag a crowbar FET on GP12\r\n");
         uart_cli_send("                   ON forces EXTERNAL + idles the gate, refuses INTERNAL (session-only)\r\n");
         uart_cli_send("TARGET FORMAT [<fmt>]  - Get/set console line format, e.g. 8N1 8E1 7O2 (default: 8N1)\r\n");
+        uart_cli_send("TARGET GLITCH APPROTECT [d0 d1 dstep] [w0 w1 wstep] [off settle tries] - nRF52840 APPROTECT 2D glitch sweep (power-cycle, DEC1 crowbar) [NRF]\r\n");
+        uart_cli_send("TARGET GLITCH APPROTECTRST [d0 d1 dstep] [w0 w1 wstep] [reset_hold settle tries] - same, warm nRST(GP15) reboot, VDD stays on [NRF]\r\n");
+        uart_cli_send("TARGET GLITCH APPROTECTCAP [d0 d1 dstep] [w0 w1 wstep] [reset_hold settle tries] - same, warm CTRL-AP reboot over SWD (no nRST pad) [NRF]\r\n");
         uart_cli_send("TARGET GLITCH BYPASS [attempts] [bytes] [voltage_mv] - RDP1 POR-glitch + flash dump; voltage_mv skips SWEEP [STM32F1/F4]\r\n");
         uart_cli_send("TARGET GLITCH CLEANWAKE          - Control: SRAM-boot + STOP/wake, no debug, try flash read\r\n");
         uart_cli_send("TARGET GLITCH GLITCH_REGDUMP [n]  - Glitch + register dump\r\n");
@@ -819,6 +825,13 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("TARGET I2C SCAN        - Scan I2C bus for bootloader (GP4=SCL/GP5=SDA) [STM32]\r\n");
         uart_cli_send("TARGET I2C SYNC [addr7] - Scan then GET on found address [STM32]\r\n");
         uart_cli_send("TARGET I2C WRITE <addr> <hex>        - Write memory (hex bytes, max 256) [STM32]\r\n");
+        uart_cli_send("TARGET NRF INFO            - Connect, report APPROTECT lock state + FICR/UICR if open [NRF]\r\n");
+        uart_cli_send("TARGET NRF STATUS         - DPIDR + APPROTECT state (quick probe) [NRF]\r\n");
+        uart_cli_send("TARGET NRF DUMP [addr] [bytes] - SWD memory hex dump; needs an unlocked part [NRF]\r\n");
+        uart_cli_send("TARGET NRF RESET          - Soft reset via CTRL-AP [NRF]\r\n");
+        uart_cli_send("TARGET NRF SHOT [delay_us] [width_cyc] - Single power-cycle crowbar shot, GP22 scope marker [NRF]\r\n");
+        uart_cli_send("TARGET NRF SHOTRST [delay_us] [width_cyc] [hold_us] - Single warm-nRST crowbar shot, GP15 scope trigger [NRF]\r\n");
+        uart_cli_send("TARGET NRF ERASE          - CTRL-AP ERASEALL mass-erase + recover (destructive) [NRF]\r\n");
         uart_cli_send("TARGET POWER [INT|EXT [AHIGH|ALOW]] - Set power group mode\r\n");
         uart_cli_send("                   INT = GP10/11/12 ganged power source (default)\r\n");
         uart_cli_send("                   EXT = GP10 supply, GP11 spare, GP12 crowbar gate\r\n");
@@ -1061,6 +1074,8 @@ void command_parser_execute(cmd_parts_t *parts) {
         } else if (target_is_stm32(target_type)) {
             const stm32_target_info_t *info = stm32_get_target_info(target_type);
             target_type_str = info ? info->name : "STM32";
+        } else if (target_is_nrf(target_type)) {
+            target_type_str = "nRF52840";
         }
         uart_cli_printf("Type:         %s\r\n", target_type_str);
         extern bool psu_is_active(void);
@@ -1698,7 +1713,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         extern bool target_reset_get_idle_hold(void);
 
         if (parts->count < 2) {
-            uart_cli_send("ERROR: Usage: TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4|BOOTLOADER|SYNC|SEND|RESPONSE|RESET|TIMEOUT|TERM|BAUD|FORMAT|POWER|I2C>\r\n");
+            uart_cli_send("ERROR: Usage: TARGET <LPC|LPC2|LPC17|STM32F1|STM32F3|STM32F4|STM32L4|NRF52840|NRF|BOOTLOADER|SYNC|SEND|RESPONSE|RESET|TIMEOUT|TERM|BAUD|FORMAT|POWER|I2C>\r\n");
             goto api_response;
         }
 
@@ -1721,6 +1736,52 @@ void command_parser_execute(cmd_parts_t *parts) {
         } else if (strcmp(parts->parts[1], "STM32L4") == 0) {
             target_set_type(TARGET_STM32L4);
             uart_cli_send("OK: Target type set to STM32L4 (Cortex-M4, 256KB flash)\r\n");
+        } else if (strcmp(parts->parts[1], "NRF52840") == 0) {
+            target_set_type(TARGET_NRF52840);
+            swd_init();
+            uart_cli_send("OK: Target type set to nRF52840 (Cortex-M4F, SWD GP17/GP18, nRST GP15)\r\n");
+            uart_cli_send("    Glitch DEC1 via EXTERNAL-mode crowbar on GP12; attack: TARGET GLITCH APPROTECT\r\n");
+        } else if (strcmp(parts->parts[1], "NRF") == 0) {
+            // nRF52840 operations: INFO | STATUS | DUMP [addr] [bytes] | RESET | SHOT | SHOTRST | ERASE
+            if (target_get_type() != TARGET_NRF52840) {
+                target_set_type(TARGET_NRF52840);
+                swd_init();
+            }
+            if (parts->count < 3 || strcmp(parts->parts[2], "INFO") == 0) {
+                nrf_cmd_info();
+            } else if (strcmp(parts->parts[2], "STATUS") == 0) {
+                uint32_t dpidr = nrf_connect();
+                if (dpidr == 0) {
+                    uart_cli_send("nRF: NOT CONNECTED\r\n");
+                } else {
+                    uart_cli_printf("nRF: DPIDR=0x%08X  APPROTECT=%s\r\n", (unsigned)dpidr,
+                                    nrf_is_unlocked() ? "UNPROTECTED" : "PROTECTED");
+                }
+            } else if (strcmp(parts->parts[2], "DUMP") == 0) {
+                uint32_t addr = (parts->count >= 4) ? (uint32_t)strtoul(parts->parts[3], NULL, 0) : 0;
+                uint32_t bytes = (parts->count >= 5) ? (uint32_t)strtoul(parts->parts[4], NULL, 0) : 256;
+                nrf_connect();
+                uint32_t got = nrf_dump_mem(addr, bytes);
+                uart_cli_printf("Dumped %u bytes from 0x%08X\r\n", (unsigned)got, (unsigned)addr);
+            } else if (strcmp(parts->parts[2], "RESET") == 0) {
+                nrf_connect();
+                nrf_soft_reset();
+                uart_cli_send("OK: nRF soft reset via CTRL-AP\r\n");
+            } else if (strcmp(parts->parts[2], "SHOT") == 0) {
+                uint32_t delay_us = (parts->count >= 4) ? (uint32_t)strtoul(parts->parts[3], NULL, 0) : 5000;
+                uint32_t width    = (parts->count >= 5) ? (uint32_t)strtoul(parts->parts[4], NULL, 0) : 200;
+                nrf_glitch_shot(delay_us, width);
+            } else if (strcmp(parts->parts[2], "SHOTRST") == 0) {
+                uint32_t delay_us = (parts->count >= 4) ? (uint32_t)strtoul(parts->parts[3], NULL, 0) : 3;
+                uint32_t width    = (parts->count >= 5) ? (uint32_t)strtoul(parts->parts[4], NULL, 0) : 300;
+                uint32_t hold     = (parts->count >= 6) ? (uint32_t)strtoul(parts->parts[5], NULL, 0) : 200;
+                nrf_glitch_shot_reset(delay_us, width, hold);
+            } else if (strcmp(parts->parts[2], "ERASE") == 0) {
+                nrf_erase_all();
+            } else {
+                uart_cli_send("ERROR: Usage: TARGET NRF <INFO|STATUS|DUMP [addr] [bytes]|RESET|"
+                              "SHOT [delay_us] [width_cyc]|SHOTRST [delay_us] [width_cyc] [reset_hold_us]|ERASE>\r\n");
+            }
         } else if (strcmp(parts->parts[1], "BOOT0") == 0) {
             gpio_init(PIN_BOOT0);
             gpio_set_dir(PIN_BOOT0, GPIO_OUT);
@@ -2009,9 +2070,9 @@ void command_parser_execute(cmd_parts_t *parts) {
                 }
 
                 if (strcmp(parts->parts[2], "ON") == 0) {
-                    target_power_on();
+                    target_power_on(false);
                 } else if (strcmp(parts->parts[2], "OFF") == 0) {
-                    target_power_off();
+                    target_power_off(false);
                 } else if (strcmp(parts->parts[2], "CYCLE") == 0) {
                     uint32_t cycle_time_ms = 300;
                     if (parts->count > 4) {
@@ -2600,12 +2661,86 @@ void command_parser_execute(cmd_parts_t *parts) {
                 uart_cli_send("  I2CPULSE [n] [lo] [hi] [step] [w] - PIO ns-resolution rail pulse sweep (ticks)\r\n");
                 uart_cli_send("  ETSRECON [phases] [reps]   - ADC1 equivalent-time power recon: locate RDP check in time\r\n");
                 uart_cli_send("                               (mv = dip depth in mV, 0/omit = auto-sweep 1.30->0.70V)\r\n");
+                uart_cli_send("  APPROTECT [d0 d1 dstep] [w0 w1 wstep] [off settle tries]\r\n");
+                uart_cli_send("                             - nRF52840 APPROTECT 2D glitch sweep (delay x width, DEC1 crowbar, power-cycle)\r\n");
+                uart_cli_send("  APPROTECTRST [d0 d1 dstep] [w0 w1 wstep] [reset_hold_us settle tries]\r\n");
+                uart_cli_send("                             - same, warm reboot via nRST(GP15), VDD stays on; delay from reset edge\r\n");
+                uart_cli_send("  APPROTECTCAP [d0 d1 dstep] [w0 w1 wstep] [reset_hold_us settle tries]\r\n");
+                uart_cli_send("                             - same, warm reboot via CTRL-AP over SWD (no nRST pad needed)\r\n");
             } else {
                 const char *glitch_cmds[] = {"TEST", "SWEEP", "PAYLOAD", "BYPASS", "SHADOWBYPASS", "SHADOWSCAN", "LPCBYPASS",
                                              "HALT", "CLEANWAKE", "SHADOWCHAR", "SHADOWTRACE", "LITERAL", "REGDUMP", "GLITCH_REGDUMP", "RESETTEST", "TIMING",
                                              "ROMFPB", "ROMFPBCTL", "ROMGADGET", "I2CGATE",
-                                             "I2CPROBE", "I2CPULSE", "ETSRECON"};
+                                             "I2CPROBE", "I2CPULSE", "ETSRECON",
+                                             "APPROTECT", "APPROTECTRST", "APPROTECTCAP"};
                 if (!match_and_replace(&parts->parts[2], glitch_cmds, sizeof(glitch_cmds) / sizeof(glitch_cmds[0]), "GLITCH command")) {
+                    goto api_response;
+                }
+
+                if (strcmp(parts->parts[2], "APPROTECT") == 0) {
+                    // nRF52840 APPROTECT 2D sweep (power-cycle entry). Defaults aligned
+                    // to atc1441's recipe: delay 2000..30000us, power-off 50ms, swd-wait
+                    // (settle) 100ms, width inner / delay outer in the 1-3us safe band.
+                    // If tries is omitted it defaults to one full grid pass. All positional.
+                    uint32_t d_start = (parts->count >= 4)  ? (uint32_t)strtoul(parts->parts[3],  NULL, 0) : 2000;
+                    uint32_t d_end   = (parts->count >= 5)  ? (uint32_t)strtoul(parts->parts[4],  NULL, 0) : 30000;
+                    uint32_t d_step  = (parts->count >= 6)  ? (uint32_t)strtoul(parts->parts[5],  NULL, 0) : 25;
+                    uint32_t w_start = (parts->count >= 7)  ? (uint32_t)strtoul(parts->parts[6],  NULL, 0) : 150;
+                    uint32_t w_end   = (parts->count >= 8)  ? (uint32_t)strtoul(parts->parts[7],  NULL, 0) : 450;
+                    uint32_t w_step  = (parts->count >= 9)  ? (uint32_t)strtoul(parts->parts[8],  NULL, 0) : 50;
+                    uint32_t off_ms  = (parts->count >= 10) ? (uint32_t)strtoul(parts->parts[9],  NULL, 0) : 50;
+                    uint32_t settle  = (parts->count >= 11) ? (uint32_t)strtoul(parts->parts[10], NULL, 0) : 100;
+                    uint32_t tries;
+                    if (parts->count >= 12) {
+                        tries = (uint32_t)strtoul(parts->parts[11], NULL, 0);
+                    } else {
+                        uint32_t ds = d_step ? d_step : 1, ws = w_step ? w_step : 1;
+                        uint32_t nd = (d_end >= d_start) ? ((d_end - d_start) / ds + 1) : 1;
+                        uint32_t nw = (w_end >= w_start) ? ((w_end - w_start) / ws + 1) : 1;
+                        tries = nd * nw;
+                    }
+                    if (target_get_type() != TARGET_NRF52840) {
+                        target_set_type(TARGET_NRF52840);
+                        swd_init();
+                    }
+                    bool ok = nrf_glitch_approtect(d_start, d_end, d_step, w_start, w_end, w_step,
+                                                   off_ms, settle, tries);
+                    uart_cli_printf("APPROTECT glitch %s\r\n", ok ? "SUCCEEDED" : "did not unlock");
+                    goto api_response;
+                }
+
+                if (strcmp(parts->parts[2], "APPROTECTRST") == 0 ||
+                    strcmp(parts->parts[2], "APPROTECTCAP") == 0) {
+                    // RESET-based variants: VDD stays ON, reboot each attempt. delay is
+                    // measured from the reset RELEASE edge (de-jittered). RST reboots via
+                    // nRST(GP15); CAP reboots via CTRL-AP over SWD (no nRST pad needed).
+                    // [d0 d1 dstep] [w0 w1 wstep] [reset_hold_us settle tries], all positional.
+                    bool via_ctrlap = (strcmp(parts->parts[2], "APPROTECTCAP") == 0);
+                    uint32_t d_start = (parts->count >= 4)  ? (uint32_t)strtoul(parts->parts[3],  NULL, 0) : 0;
+                    uint32_t d_end   = (parts->count >= 5)  ? (uint32_t)strtoul(parts->parts[4],  NULL, 0) : 300;
+                    uint32_t d_step  = (parts->count >= 6)  ? (uint32_t)strtoul(parts->parts[5],  NULL, 0) : 2;
+                    uint32_t w_start = (parts->count >= 7)  ? (uint32_t)strtoul(parts->parts[6],  NULL, 0) : 165;
+                    uint32_t w_end   = (parts->count >= 8)  ? (uint32_t)strtoul(parts->parts[7],  NULL, 0) : 175;
+                    uint32_t w_step  = (parts->count >= 9)  ? (uint32_t)strtoul(parts->parts[8],  NULL, 0) : 2;
+                    uint32_t rhold   = (parts->count >= 10) ? (uint32_t)strtoul(parts->parts[9],  NULL, 0) : 200;
+                    uint32_t settle  = (parts->count >= 11) ? (uint32_t)strtoul(parts->parts[10], NULL, 0) : 8;
+                    uint32_t tries;
+                    if (parts->count >= 12) {
+                        tries = (uint32_t)strtoul(parts->parts[11], NULL, 0);
+                    } else {
+                        uint32_t ds = d_step ? d_step : 1, ws = w_step ? w_step : 1;
+                        uint32_t nd = (d_end >= d_start) ? ((d_end - d_start) / ds + 1) : 1;
+                        uint32_t nw = (w_end >= w_start) ? ((w_end - w_start) / ws + 1) : 1;
+                        tries = nd * nw;
+                    }
+                    if (target_get_type() != TARGET_NRF52840) {
+                        target_set_type(TARGET_NRF52840);
+                        swd_init();
+                    }
+                    bool ok = nrf_glitch_approtect_reset(d_start, d_end, d_step, w_start, w_end, w_step,
+                                                         rhold, settle, tries, via_ctrlap);
+                    uart_cli_printf("%s glitch %s\r\n", via_ctrlap ? "APPROTECTCAP" : "APPROTECTRST",
+                                    ok ? "SUCCEEDED" : "did not unlock");
                     goto api_response;
                 }
 

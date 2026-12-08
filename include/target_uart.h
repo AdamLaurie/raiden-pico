@@ -74,9 +74,14 @@ bool target_uart_set_console_format(const char *spec);   // "8N1","8E1","7O2",..
 // autobaud target locks to the current console baud.
 void target_uart_terminal(bool send_autobaud);
 
-// Target power control
-void target_power_on(void);
-void target_power_off(void);
+// Target power control. `silent` = bare GPIO toggle only, with NO USB CLI print
+// and no PSU routing: for glitch timing-critical paths where uart_cli_send()'s
+// printf()+fflush() on USB CDC would block for tens of us and add jitter between
+// power-on and the shot. Silent is mode-aware (drives power_active_mask): GP10
+// only in EXTERNAL, GP10/11/12 in INTERNAL, and a no-op while the PSU holds
+// GP10/11 (PSU power is UART-paced and far too slow to glitch anyway).
+void target_power_on(bool silent);
+void target_power_off(bool silent);
 void target_power_cycle(uint32_t time_ms);
 bool target_power_get_state(void);
 void target_power_ensure_on(void);  // silent power-on for connect/sync choke points

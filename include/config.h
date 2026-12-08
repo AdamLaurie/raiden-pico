@@ -88,6 +88,7 @@ typedef enum {
     TARGET_STM32F3,     // STM32F334 etc (Cortex-M4)
     TARGET_STM32F4,     // STM32F401/F429 etc (Cortex-M4)
     TARGET_STM32L4,     // STM32L451/L452 etc (Cortex-M4)
+    TARGET_NRF52840,    // Nordic nRF52840 (Cortex-M4F) — APPROTECT debug-unlock glitch target
 } target_type_t;
 
 // Helper to check if any STM32 family is selected
@@ -98,6 +99,11 @@ static inline bool target_is_stm32(target_type_t t) {
 // Helper to check if any LPC family is selected
 static inline bool target_is_lpc(target_type_t t) {
     return t == TARGET_LPC || t == TARGET_LPC_CM;
+}
+
+// Helper to check if an nRF target is selected
+static inline bool target_is_nrf(target_type_t t) {
+    return t == TARGET_NRF52840;
 }
 
 // STM32 flash controller register map (varies by family)

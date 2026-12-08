@@ -1691,7 +1691,17 @@ void target_power_ensure_on(void) {
     }
 }
 
-void target_power_on(void) {
+void target_power_on(bool silent) {
+    // Silent: bare, mode-aware GPIO toggle for the glitch timing path — no USB
+    // print (printf+fflush on USB CDC blocks tens of us, offsetting+jittering the
+    // fire), and a no-op under the PSU (its GP10/11 must not be fought; PSU power
+    // is UART-paced and unglitchable anyway). See target_uart.h.
+    if (silent) {
+        if (psu_is_active()) return;
+        power_ensure_init();
+        power_drive(power_active_mask(), true);
+        return;
+    }
     if (psu_is_active()) {
         if (psu_power_on_quiet()) uart_cli_send("OK: Target power ON (PSU output)\r\n");
         else psu_power_error("ON");
@@ -1701,7 +1711,13 @@ void target_power_on(void) {
     uart_cli_send("OK: Target power ON\r\n");
 }
 
-void target_power_off(void) {
+void target_power_off(bool silent) {
+    if (silent) {   // bare mode-aware GPIO toggle, no print, PSU no-op (see above)
+        if (psu_is_active()) return;
+        power_ensure_init();
+        power_drive(power_active_mask(), false);
+        return;
+    }
     if (psu_is_active()) {
         if (psu_supply_set(false)) uart_cli_send("OK: Target power OFF (PSU output)\r\n");
         else psu_power_error("OFF");

@@ -386,7 +386,7 @@ class TestDebug:
 
 class TestTargetType:
 
-    @pytest.mark.parametrize("target", ["LPC", "STM32F1", "STM32F3", "STM32F4", "STM32L4"])
+    @pytest.mark.parametrize("target", ["LPC", "STM32F1", "STM32F3", "STM32F4", "STM32L4", "NRF52840"])
     def test_set_target_type(self, raiden, target):
         r = raiden.cmd(f"TARGET {target}")
         assert "OK" in r or target in r
@@ -395,6 +395,40 @@ class TestTargetType:
         raiden.cmd("TARGET STM32F1")
         r = raiden.cmd("STATUS", wait=2)
         assert "STM32F1" in r
+
+    def test_nrf_type_in_status(self, raiden):
+        raiden.cmd("TARGET NRF52840")
+        r = raiden.cmd("STATUS", wait=2)
+        assert "nRF52840" in r
+
+
+class TestNrfTarget:
+    """nRF52840 CLI surface, hardware-free paths only. No nRF target is wired, so
+    these exercise type selection, the safe SWD probe (reports NOT CONNECTED), and
+    the sub-command error path. The glitch verbs (SHOT/SHOTRST/APPROTECT*/ERASE)
+    switch power mode and fire the crowbar, so they are NOT exercised here — they
+    belong behind a wired-target config, like the power-group tests."""
+
+    def test_set_type_ok(self, raiden):
+        r = raiden.cmd("TARGET NRF52840")
+        assert "OK" in r and "nRF52840" in r
+
+    def test_status_probe_no_target(self, raiden):
+        # No target wired: the SWD probe must fail gracefully, not hang.
+        raiden.cmd("TARGET NRF52840")
+        r = raiden.cmd("TARGET NRF STATUS", wait=2)
+        assert "NOT CONNECTED" in r or "DPIDR" in r
+
+    def test_info_no_target(self, raiden):
+        # Bare TARGET NRF defaults to INFO; must report not-connected cleanly.
+        raiden.cmd("TARGET NRF52840")
+        r = raiden.cmd("TARGET NRF INFO", wait=2)
+        assert "NOT CONNECTED" in r or "nRF52840 Info" in r
+
+    def test_bad_subcommand_rejected(self, raiden):
+        raiden.cmd("TARGET NRF52840")
+        r = raiden.cmd("TARGET NRF WIBBLE")
+        assert "ERROR" in r
 
 
 class TestTargetReset:

@@ -1,3 +1,28 @@
+## [0.31] — 2026-12-08 — nRF52840 APPROTECT glitch target
+
+### Added
+- **New target: Nordic nRF52840** (`TARGET NRF52840`). APPROTECT (debug readback
+  protection) bypass via voltage fault injection on the DEC1 core rail, then SWD
+  flash/RAM readout once the part unlocks. Attack model follows LimitedResults /
+  atc1441. Built on the existing vendor-neutral `swd_*` API — CTRL-AP (AP 1) for
+  APPROTECTSTATUS / RESET / ERASEALL, AHB-AP (AP 0) for FICR/UICR/flash.
+  - **Crowbar on GP12.** The DEC1 crowbar MOSFET is driven by the existing
+    EXTERNAL-power-mode crowbar gate (GP12, polarity-aware) — the same gate used
+    by `TARGET CROWBAR`. The nRF glitch paths switch the firmware into EXTERNAL
+    power mode so `glitch_arm()`'s crowbar pulse SM carries each shot; they never
+    drive the GP2 trigger output directly.
+  - **CLI:** `TARGET NRF <INFO|STATUS|DUMP|RESET|SHOT|SHOTRST|ERASE>` for probing,
+    dumping, scope single-shots and mass-erase recovery; `TARGET GLITCH APPROTECT`
+    (power-cycle), `APPROTECTRST` (warm nRST reboot) and `APPROTECTCAP` (warm
+    CTRL-AP reboot over SWD, no nRST pad) run the delay×width sweep.
+  - Lock state uses a real AHB FICR read as ground truth (the CTRL-AP
+    APPROTECTSTATUS bit is unreliable on nRF52), and each sweep pre-flights that
+    the part is actually locked before running.
+- **`target_power_on(silent)` / `target_power_off(silent)`** gained a `silent`
+  argument — a bare, mode-aware GPIO toggle with no USB CLI print (and a no-op
+  under the PSU), for glitch timing-critical paths where `uart_cli_send()`'s USB
+  blocking would offset and jitter the fire time.
+
 ## [0.30] — 2026-12-07 — Alphabetical HELP; doc/code sync fixes; board device path; version in USB name
 
 ### Changed
