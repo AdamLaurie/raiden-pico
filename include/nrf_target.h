@@ -35,8 +35,9 @@
 // Crowbar pulse-width band for nRF52840, in 6.67ns cycles @150MHz.
 // UPPER bound kept at ~3 us: a longer pulse risks the boot disturbance latching
 // a mass-erase (NVMC ERASEALL) instead of a clean APPROTECT-readback fault.
-// LOWER bound dropped to ~67 ns: a full 1 us crowbar fully collapses DEC1 (C4
-// 100nF still fitted) and just cleanly RESETS the part (0 disrupts/0 unlock over
+// LOWER bound dropped to ~67 ns: a full 1 us crowbar fully collapses DEC1 (with
+// the 100nF DEC1 cap still fitted -- C5 on the PCA10059 dongle) and just cleanly
+// RESETS the part (0 disrupts/0 unlock over
 // 7k attempts). atc1441's working glitch is a SHALLOW partial droop, not a
 // collapse, so we need sub-us pulses that only dent the rail and corrupt the
 // single APPROTECT-readback instruction without browning the core out.
@@ -67,36 +68,19 @@
 #define NRF_NVMC_READY         0x4001E400
 #define NRF_NVMC_CONFIG        0x4001E504
 
-// nRF connection state mirrors atc1441: 0=no link, 1=locked, 2=unlocked
-typedef struct {
-    uint32_t dpidr;
-    uint8_t  state;        // 0 none, 1 connected+locked, 2 connected+unlocked
-    uint32_t info_part;
-    uint32_t info_variant;
-    uint32_t info_package;
-    uint32_t codepage_size;
-    uint32_t codesize;
-    uint32_t flash_size;   // codepage_size * codesize
-    uint32_t uicr_approtect;
-} nrf_info_t;
+// This module is intentionally lean: it owns only the Nordic-specific attack and
+// CTRL-AP (AP index 1) ops. Generic readout — DP ID, FICR, flash, memory, nRST
+// reset — is plain AHB-AP/SWD and goes through the SWD command family instead
+// (SWD IDCODE / SWD READ / SWD MEMDUMP / SWD RESET), not reimplemented here.
 
 // Connect over SWD and read the DP ID. Does NOT require AHB-AP (works while
 // the part is locked). Returns DPIDR (NRF_DPIDR on success, 0 on failure).
 uint32_t nrf_connect(void);
 
-// Read CTRL-AP APPROTECTSTATUS. Returns true if the debug interface is
-// currently UNPROTECTED (bit0 set) - i.e. a glitch succeeded or part is open.
+// Lock check (ground-truthed): true if the debug interface is UNPROTECTED —
+// EITHER CTRL-AP APPROTECTSTATUS bit0 is set OR a FICR word reads back correctly
+// over the AHB-AP (the FICR read is authoritative; APPROTECTSTATUS alone lies).
 bool nrf_is_unlocked(void);
-
-// Populate info (FICR/UICR). FICR/UICR reads require an unlocked part.
-// Returns true if connected. Fills i->state accordingly.
-bool nrf_read_info(nrf_info_t *i);
-
-// Print INFO to the CLI (connect + lock state + FICR/UICR if readable).
-void nrf_cmd_info(void);
-
-// Soft-reset the target via CTRL-AP.
-void nrf_soft_reset(void);
 
 // CTRL-AP ERASEALL recovery: mass-erase flash+UICR and (on a recoverable part)
 // re-open debug. Destructive. Returns true if the part is UNPROTECTED afterwards.
@@ -113,9 +97,18 @@ void nrf_glitch_shot(uint32_t delay_us, uint32_t width_cyc);
 // crowbar pulse. No SWD probe. Trigger the scope on the GP15 release edge.
 void nrf_glitch_shot_reset(uint32_t delay_us, uint32_t width_cyc, uint32_t reset_hold_us);
 
-// Dump `bytes` of target memory starting at `addr` over AHB-AP as a hex dump.
-// Requires an unlocked part. Returns bytes actually read.
-uint32_t nrf_dump_mem(uint32_t addr, uint32_t bytes);
+// EXPERIMENTAL: voltage-referenced trigger on the DEC1 boot ramp (ADC0/GP26).
+// Cold power-cycles, watches DEC1 rise on GP26, and (width_cyc>0) fires the glitch
+// engine on the first up-crossing of `thresh_mv` after `offset_us` — referencing the
+// shot off a rail voltage (≈ core-start) instead of a blind fixed delay. width_cyc==0
+// = passive PROFILE only (report ramp shape + crossing time; no GPIO fire). Keeps the
+// current power mode, so it runs on the INTERNAL ganged-pin supply with no FET.
+//   thresh_mv  : DEC1 trigger level (0 -> 1000 mV default)
+//   timeout_us : max wait for the crossing after power-on (0 -> 3000 us)
+//   offset_us  : delay from the crossing to the fire (trigger mode)
+//   width_cyc  : crowbar width, 0 = profile-only; else clamped to the safe band
+void nrf_glitch_vtrig(uint32_t thresh_mv, uint32_t timeout_us,
+                      uint32_t offset_us, uint32_t width_cyc);
 
 // APPROTECT voltage-glitch 2D sweep (delay x width).
 //   delay_start_us..delay_end_us : crowbar delay after power-on (outer sweep)
@@ -129,11 +122,44 @@ uint32_t nrf_dump_mem(uint32_t addr, uint32_t bytes);
 //   max_attempts                 : total power-cycle attempts before giving up
 // Width is swept inner / delay outer: each delay is tried across all widths
 // before the delay advances. Returns true on unlock (SWD left connected).
+//   anchor_release : false = delay measured from power-on (PSU-ramp jittery);
+//                    true  = COLD power-cycle, but each shot waits for the target's
+//                    nRST (GP15) reset-release edge and measures delay from THAT edge
+//                    — removes the power-on->release jitter that tracks the supply ramp,
+//                    while keeping the guaranteed cold APPROTECT-latch reload.
 bool nrf_glitch_approtect(uint32_t delay_start_us, uint32_t delay_end_us,
                           uint32_t delay_step_us, uint32_t width_start_cyc,
                           uint32_t width_end_cyc, uint32_t width_step_cyc,
                           uint32_t power_off_ms, uint32_t settle_ms,
-                          uint32_t max_attempts);
+                          uint32_t max_attempts, bool anchor_release);
+
+// EXPERIMENTAL: APPROTECT bypass by SUPPLY COLLAPSE — pulls the active power mask
+// (GP10, or GP10/11/12 ganged) LOW mid-boot to dip VDD through the GPIO low-side
+// transistor (a FET-free, weak "crowbar" on VDD; reaches DEC1 only via the LDO).
+// `width_*` is in MICROSECONDS (a us-scale supply dip, not a ns crowbar pulse).
+// First measures the dip on GP26/ADC0 to report whether the sink can move the rail.
+// Returns true on unlock (SWD left connected).
+bool nrf_glitch_approtect_vdd(uint32_t delay_start_us, uint32_t delay_end_us,
+                              uint32_t delay_step_us, uint32_t width_start_us,
+                              uint32_t width_end_us, uint32_t width_step_us,
+                              uint32_t power_off_ms, uint32_t settle_ms,
+                              uint32_t max_attempts);
+
+// EXPERIMENTAL — VMIN CORRUPTION SWEEP (pass 2: ADC-gated depth scan). Timing is
+// already fixed by the VTRIG/SWEEP droop profile; this sweeps the DEPTH of the dip.
+// Each shot drives the active power mask LOW and polls GP26/ADC0, releasing the
+// instant VDD <= the swept VMIN threshold (depth-referenced, not duration-referenced
+// like APPROTECTVDD). Classifies each shot clean / CORRUPT (SWD lost) / UNLOCK and
+// reports the corruption knee (shallowest VMIN that corrupts vs deepest clean boot)
+// to hand to the real attack. Keeps the current power mode (INTERNAL ganged / GP10) —
+// does NOT switch to the EXTERNAL crowbar path. On stock decoupling the knee is the
+// brown-out threshold (RC-limited sink, see VMIN.md); a logic-fault band needs a
+// sub-us dip (strip VDD caps / crowbar FET). Returns true on unlock.
+bool nrf_vmin_corruption_sweep(uint32_t delay_start_us, uint32_t delay_end_us,
+                               uint32_t delay_step_us, uint32_t vmin_start_mv,
+                               uint32_t vmin_end_mv, uint32_t vmin_step_mv,
+                               uint32_t power_off_ms, uint32_t settle_ms,
+                               uint32_t max_attempts);
 
 // RESET-based variant: VDD stays on, reboot via nRST (GP15) each attempt. `delay_us`
 // is from the nRST RELEASE edge; `reset_hold_us` is the nRST low duration. De-jitters

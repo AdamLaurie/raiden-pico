@@ -276,6 +276,9 @@ static bool reset_pin_initialized = false;
 static bool reset_idle_hold = false;
 void target_reset_set_idle_hold(bool hold) { reset_idle_hold = hold; }
 bool target_reset_get_idle_hold(void) { return reset_idle_hold; }
+uint8_t  target_reset_get_pin(void)         { return reset_pin; }
+uint32_t target_reset_get_period_ms(void)   { return reset_period_ms; }
+bool     target_reset_get_active_high(void) { return reset_active_high; }
 // After a reset pulse, drive the release (inactive) edge actively for this long
 // before going high-Z, so nRST gets a clean, fast rising edge the target can
 // latch boot mode on even when the board has an nRST cap + weak pull-up.
@@ -330,6 +333,11 @@ static inline uint32_t power_active_mask(void) {
 // left as an input (e.g. across a mode switch) it would read low regardless, so
 // ON/OFF must (re)assert the direction. Makes TARGET POWER ON/OFF work in both
 // power modes from any prior pin state.
+// Public accessor for the nRF GP10 supply-collapse glitch (see target_uart.h).
+uint32_t target_power_active_mask(void) {
+    return power_active_mask();
+}
+
 static void power_drive(uint32_t mask, bool on) {
     for (uint pin = 0; pin < 32; pin++) {
         if (mask & (1u << pin)) {

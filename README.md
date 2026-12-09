@@ -478,7 +478,7 @@ Raiden Pico includes built-in support for entering bootloader mode on common mic
 - `STM32` - STMicroelectronics STM32 series
 - `NRF52840` - Nordic nRF52840, APPROTECT debug-unlock glitch target (SWD + DEC1 crowbar; see below)
 
-#### nRF52840 — APPROTECT glitch (`TARGET NRF…`, `TARGET GLITCH APPROTECT…`)
+#### nRF52840 — APPROTECT glitch (`TARGET NRF`, `TARGET GLITCH …`)
 
 The nRF52840's APPROTECT (debug readback protection) is bypassed with a voltage
 fault on the **DEC1** core-regulator rail (~1.3 V), *not* main VDD. The crowbar
@@ -494,16 +494,29 @@ atc1441/ESP32_nRF52_SWD. Lock state is confirmed by a real AHB-AP FICR read (the
 CTRL-AP `APPROTECTSTATUS` bit is unreliable on nRF52), and every sweep pre-flights
 that the part is actually locked before running.
 
-- **`TARGET NRF INFO`** — connect, report APPROTECT lock state, and (if open) FICR/UICR.
-- **`TARGET NRF STATUS`** — quick DPIDR + APPROTECT probe.
-- **`TARGET NRF DUMP [addr] [bytes]`** — SWD memory hex dump (needs an unlocked part; default 256 B @ 0).
-- **`TARGET NRF RESET`** — soft reset via CTRL-AP.
-- **`TARGET NRF SHOT [delay_us] [width_cyc]`** — one power-cycle crowbar shot, no probe; GP22 pulses as the scope trigger (probe DEC1).
-- **`TARGET NRF SHOTRST [delay_us] [width_cyc] [hold_us]`** — one warm-nRST crowbar shot; trigger the scope on the GP15 release edge.
-- **`TARGET NRF ERASE`** — CTRL-AP `ERASEALL` mass-erase + recover (destructive; re-opens a recoverable part).
-- **`TARGET GLITCH APPROTECT [d0 d1 dstep] [w0 w1 wstep] [off settle tries]`** — 2D delay×width sweep, **power-cycle** entry (drops the switched supply each attempt). Widths are clamped to the ~67 ns–3 µs safe band (a longer pulse risks latching a mass-erase). All args positional; omit `tries` for one full grid pass.
-- **`TARGET GLITCH APPROTECTRST […] [reset_hold_us settle tries]`** — same sweep but **warm reboot via nRST (GP15)**, VDD stays up; delay is measured from the reset-release edge (de-jittered, no rail ramp).
+`TARGET NRF` (or `TARGET NRF52840`) just **selects the nRF52840 target type**, like
+`TARGET LPC` — it is not an operations verb. All nRF operations live under
+**`TARGET GLITCH`**, alongside the APPROTECT sweeps:
+
+- **`TARGET GLITCH STATUS`** — DPIDR + APPROTECT lock state (CTRL-AP quick probe).
+- **`TARGET GLITCH SHOT [delay_us] [width_cyc]`** — one power-cycle crowbar shot, no probe; GP22 pulses as the scope trigger (probe DEC1).
+- **`TARGET GLITCH SHOTRST [delay_us] [width_cyc] [hold_us]`** — one warm-nRST crowbar shot; trigger the scope on the GP15 release edge.
+- **`TARGET GLITCH VTRIG [thresh_mv] [timeout_us] [offset_us] [width_cyc]`** — GP26 boot-rail profile (width 0 → auto-suggest the sweep window from the app-start droop) or voltage trigger (EXPERIMENTAL). **`TARGET GLITCH SWEEP`** on an nRF target is an alias for `VTRIG 1000 3000 0 0` (the profile).
+- **`TARGET GLITCH VMINSWEEP [d0 d1 dstep] [v0 v1 vstep] [off settle tries]`** — ⚠️ EXPERIMENTAL **pass-2 depth scan** (characterisation). With the timing already fixed by the VTRIG/SWEEP droop profile, this sweeps the *depth* of the dip: each shot drives the active power mask LOW and polls GP26/ADC0, releasing the instant VDD reaches the swept **VMIN** threshold (depth-referenced, not duration-referenced like `APPROTECTVDD`). Classifies each shot clean / **CORRUPT** (DPIDR lost) / UNLOCK / NOREACH, and reports the **corruption knee** (shallowest VMIN that corrupts vs deepest clean boot) to hand to the real attack. Keeps the current power mode (INTERNAL ganged / GP10); does **not** switch to the EXTERNAL crowbar path. Defaults: `d 1300..1540 step 40`, `v 2800..1000 mV step 100` (shallow→deep), `off 18`, `settle 100`. **RC caveat:** on stock bulk decoupling the GPIO sink is slow, so the knee is the **brown-out** threshold, not a logic fault — a true fault band appears only once the descent is sub-µs (strip VDD decoupling caps, or use a DEC1 crowbar FET).
+- **`TARGET GLITCH ERASE`** — CTRL-AP `ERASEALL` mass-erase + recover (destructive; re-opens a recoverable part).
+
+Generic readout is plain AHB-AP and goes through the **`SWD`** command family, which is
+chip-aware for the nRF: `SWD IDCODE` (chip ID — identifies the nRF from its DPIDR and
+auto-sets the type), `SWD READ 0x10000100 8` (FICR part/variant/flash size, once
+unlocked), `SWD READ FLASH <n>` / `SWD READ 0x0 <n>` / `SWD MEMDUMP` (flash @ 0x0),
+`SWD READ SRAM <n>` (RAM @ 0x20000000), `SWD RESET` (nRST). The STM32-only SWD
+commands (`SWD RDP` / `OPT` / `FLASH`) report an APPROTECT redirect on an nRF target.
+
+- **`TARGET GLITCH APPROTECT [d0 d1 dstep] [w0 w1 wstep] [off settle tries]`** — 2D delay×width sweep, **power-cycle** entry (drops the switched supply each attempt); delay is measured **from power-on**, so the absolute window tracks the VDD-ramp rate (shifts with the supply). Widths are clamped to the ~67 ns–3 µs safe band (a longer pulse risks latching a mass-erase). All args positional; omit `tries` for one full grid pass.
+- **`TARGET GLITCH APPROTECTREL [d0 d1 dstep] [w0 w1 wstep] [off settle tries]`** — same **cold power-cycle** (guaranteed APPROTECT-latch reload), but each shot waits for the target's **nRST (GP15) reset-release edge** and measures `delay` from **that** edge, not from power-on. This removes the power-on→release jitter that tracks the supply ramp, so the window transfers between rigs/supplies. Default delay `0..500 µs` (release → core-start on PCA10059). Reads GP15 as a high-Z input; warns if the release edge is missed (wiring / pull-up). **Prefer this over `APPROTECT`** once the profile (`VTRIG`) reports an `nRST released at …` time.
+- **`TARGET GLITCH APPROTECTRST […] [reset_hold_us settle tries]`** — same sweep but **warm reboot via nRST (GP15)**, VDD stays up; delay is measured from the reset-release edge (de-jittered, no rail ramp). A pin reset *does* reload APPROTECT (nRF52840 erratum 249), so this is a valid entry; the practical caveat is that the warm-reset glitch has historically been harder to land than the cold power-cycle — if it never disrupts, fall back to the cold `APPROTECTREL`.
 - **`TARGET GLITCH APPROTECTCAP […]`** — same as `APPROTECTRST` but reboots via **CTRL-AP over SWD**, needing no physical nRST pad.
+- **`TARGET GLITCH APPROTECTVDD [d0 d1 dstep] [w0 w1 wstep_us] [off settle tries]`** — ⚠️ EXPERIMENTAL, **FET-free** supply-collapse sweep: pulls the active power pin(s) (GP10, ganged GP10/11/12 in INTERNAL mode) LOW for `width` **microseconds** to sink VDD through the GPIO low-side transistor, then releases. Needs **no crowbar FET or GP12 gate** — the power pins are both source and sink. Defaults sweep the single-GP10 droop window (d 1300..1540 step 2, w 1..10 µs step 1, off 18 ms, settle 100 ms). Pre-flights a lock check and a dip probe (reports the VDD dip it achieves). **Characterisation only: proven not to bypass APPROTECT** — the GPIO sink is too slow (τ ≈ 120–150 µs), so even a dip to ~1.4 V is a clean brown-out reset, not an exploitable fault. Use it to measure the board's VDD-collapse curve, not to unlock. A real bypass needs the sub-µs DEC1 crowbar FET (`APPROTECT`).
 
 > ⚠️ The glitch verbs put the board in EXTERNAL power mode and fire the GP12
 > crowbar. Confirm your DEC1 crowbar wiring (and that the nRF's supply is the
@@ -639,7 +652,9 @@ OK: sent 0x7F autobaud sync at 115200 baud
 **`TARGET RESET [PERIOD <ms>] [PIN <n>] [HIGH|LOW] [IDLE <FLOAT|HOLD>]`** - Configure only (does NOT pulse)
 - Bare `TARGET RESET` executes a pulse with the current config; any parameter switches
   to configure-only — follow with a bare `TARGET RESET` to actually pulse.
-- Defaults: 300ms pulse, GPIO 15, active low, idle FLOAT.
+- Configuration is sticky and incremental: a partial `TARGET RESET <opt>` updates only
+  the field(s) named and keeps the rest, and a bare pulse never resets the config.
+- Defaults (until configured): 300ms pulse, GPIO 15, active low, idle FLOAT.
 - `IDLE FLOAT` leaves the reset pin high-Z after the pulse (TREF-safe default); `IDLE HOLD`
   keeps driving it to the released level (more reliable nRST on a Nucleo, whose cap + weak
   pull-up make a floated release edge marginal). `IDLE` with no/unknown mode errors.

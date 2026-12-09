@@ -1,4 +1,4 @@
-## [0.31] — 2026-12-08 — nRF52840 APPROTECT glitch target
+## [0.31] — 2026-12-09 — nRF52840 APPROTECT glitch target
 
 ### Added
 - **New target: Nordic nRF52840** (`TARGET NRF52840`). APPROTECT (debug readback
@@ -11,10 +11,78 @@
     by `TARGET CROWBAR`. The nRF glitch paths switch the firmware into EXTERNAL
     power mode so `glitch_arm()`'s crowbar pulse SM carries each shot; they never
     drive the GP2 trigger output directly.
-  - **CLI:** `TARGET NRF <INFO|STATUS|DUMP|RESET|SHOT|SHOTRST|ERASE>` for probing,
-    dumping, scope single-shots and mass-erase recovery; `TARGET GLITCH APPROTECT`
-    (power-cycle), `APPROTECTRST` (warm nRST reboot) and `APPROTECTCAP` (warm
-    CTRL-AP reboot over SWD, no nRST pad) run the delay×width sweep.
+  - **CLI:** `TARGET NRF` (alias of `TARGET NRF52840`) only **selects the type**,
+    like `TARGET LPC` — it is not an operations verb. All nRF operations live under
+    `TARGET GLITCH`: `STATUS` (APPROTECT lock probe), `SHOT` / `SHOTRST` (scope
+    single-shots), `VTRIG` (GP26 profile/trigger), `ERASE` (mass-erase recovery),
+    and the `APPROTECT` / `APPROTECTRST` (warm nRST reboot) / `APPROTECTCAP` (warm
+    CTRL-AP reboot over SWD, no nRST pad) delay×width sweeps. Keeping `NRF` an ops
+    verb had masked the intuitive type-selector (`TARGET NRF` ran a probe instead of
+    selecting the part, unlike every other `TARGET <type>`). The module stays lean —
+    it owns only the Nordic-specific attack and CTRL-AP (AP1) ops; generic readout
+    (chip ID, FICR, flash, nRST reset) goes through the existing `SWD` command family.
+  - **`SWD` command family made chip-aware for the nRF:** `SWD READ FLASH` / `MEMDUMP`
+    resolve nRF flash at `0x0` (1 MB) and `SWD READ SRAM` resolves RAM at `0x20000000`
+    (256 KB); `swd_auto_detect_target()` now recognises the nRF from its DPIDR (not
+    just STM32 DBGMCU); and the STM32-only `SWD RDP` / `OPT` / `FLASH` give an
+    APPROTECT redirect on an nRF target instead of a misleading "auto-detect STM32"
+    error (and no longer NULL-deref `stm32_get_target_info()` for a non-STM32 part).
+  - **EXPERIMENTAL `TARGET GLITCH VTRIG`** — GP26/ADC0 boot-rail profiling + voltage-referenced
+    trigger. PROFILE mode (`width_cyc 0`) cold power-cycles, captures the rail (1024 samples),
+    **detects the app-start load-step droop**, and prints a ready-to-paste `TARGET GLITCH
+    APPROTECT` window (the APPROTECT read precedes the droop) — so the sweep window is found
+    automatically instead of blind. TRIGGER mode (`width_cyc >0`) fires the glitch on the
+    first up-crossing of a threshold. Keeps the current power mode (runs on the INTERNAL
+    ganged-pin supply, no FET). On the dongle GP26 is tapped on VDD (DEC1 unreachable).
+    `TARGET GLITCH SWEEP` on an nRF target is an alias for `VTRIG 1000 3000 0 0` (the
+    profile); on other targets it is unchanged (the SRAM-retention voltage sweep).
+    PROFILE mode also **timestamps the nRST (GP15) reset-release edge** — it watches GP15
+    as a high-Z input through the power-cycle and reports the POR→reset-release time, the
+    EARLY bound of the APPROTECT-read window (the droop is the LATE bound). When both are
+    seen it prints the bounded `[reset-release..droop]` interval and a ready-to-paste
+    release-anchored `APPROTECTREL` command. Preserves an active `SWD RESET HOLD` (does not
+    reconfigure GP15 when it is being driven low), so the boot-droop differential still works.
+  - **EXPERIMENTAL `TARGET GLITCH APPROTECTREL`** — cold power-cycle APPROTECT sweep (same as
+    `APPROTECT`, so the latch is reloaded each shot) but each shot waits for the target's
+    **nRST (GP15) reset-release edge** and measures `delay` from that edge instead of from
+    power-on. Removes the power-on→release jitter that tracks the VDD-ramp rate, so the window
+    transfers between supplies/rigs; the measured reset-release (~450 µs on PCA10059) sits well
+    before the ~940 µs core-start droop, so the power-on-anchored droop window was ~250–480 µs
+    too late. Warns if the release edge is missed (wiring / pull-up). Default delay `0..500 µs`
+    from release. `APPROTECTRST` remains the warm (VDD-up) alternative — a pin reset reloads
+    APPROTECT (erratum 249), so it is valid; the warm glitch has just been harder to land.
+  - **EXPERIMENTAL `TARGET GLITCH APPROTECTVDD`** — FET-free supply-collapse sweep
+    (`[d0 d1 dstep] [w0 w1 wstep_us] [off settle tries]`, width in **microseconds**).
+    Pulls the active power pin(s) (GP10, or ganged GP10/11/12 in INTERNAL mode) LOW
+    to sink VDD through the GPIO low-side transistor, needing **no crowbar FET or GP12
+    gate**. Pre-flights a lock check and a dip probe (reports the achieved VDD dip).
+    **Characterisation tool, not a bypass:** bench-proven on a locked PCA10059 to dip
+    VDD to ~1.4 V across the whole boot window yet give **0 disrupts / 0 unlocks** — the
+    GPIO sink (τ ≈ 120–150 µs) collapses the rail too slowly, so the brown-out detector
+    resets the core cleanly before any logic fault. Use it to measure the board's
+    VDD-collapse curve; a real APPROTECT bypass needs the sub-µs DEC1 crowbar FET.
+  - **EXPERIMENTAL `TARGET GLITCH VMINSWEEP`** — pass-2 **depth scan** to complement the
+    VTRIG/SWEEP timing profile (`[d0 d1 dstep] [v0 v1 vstep] [off settle tries]`). With
+    the timing fixed, it sweeps the dip **depth**: each shot drives the active power mask
+    LOW and polls GP26/ADC0, releasing the instant VDD reaches the swept **VMIN** threshold
+    (depth-referenced, far more repeatable across the boot ramp than a fixed-µs width).
+    Classifies each shot clean / **CORRUPT** (DPIDR lost) / UNLOCK / NOREACH and reports the
+    **corruption knee** (shallowest VMIN that corrupts vs deepest clean boot) to feed the
+    attack. Keeps the current power mode (INTERNAL ganged / GP10) — does not switch to the
+    EXTERNAL crowbar path. **RC caveat:** on stock bulk decoupling the sink is slow, so the
+    knee is the brown-out threshold, not a logic fault; a true fault band needs a sub-µs
+    descent (stripped VDD caps / crowbar FET). Characterisation tool — not itself a bypass.
+  - **`TARGET GLITCH APPROTECT` defaults retuned** to the SOLVED PCA10059 rev-2
+    operating point (cold power-cycle): delay `1050..1350 µs` (was 2000..30000),
+    width `225..265 cyc` (was 150..450), off-time `18 ms` (was 50). The old defaults
+    started the delay sweep at 2000 µs and would have *missed* the proven ~1065–1170 µs
+    window. Absolute delay tracks the VDD ramp, so re-find per rig with the boot marker.
+  - **`SWD IDCODE` now recognises the nRF52 from its DPIDR** (`0x2BA01477`) and
+    auto-sets `TARGET` to NRF52840. This DPIDR-based hint needs no AHB-AP, so it
+    identifies the part even while APPROTECT is locked (when CPUID/ROM-table reads
+    are blocked and read back as junk) — closing the gap where a locked nRF showed
+    only "Chip: Unknown". The STM32 DEV_ID auto-set is skipped for a DPIDR-matched
+    nRF so the junk DEV_ID can't clobber the type.
   - Lock state uses a real AHB FICR read as ground truth (the CTRL-AP
     APPROTECTSTATUS bit is unreliable on nRF52), and each sweep pre-flights that
     the part is actually locked before running.
@@ -22,6 +90,21 @@
   argument — a bare, mode-aware GPIO toggle with no USB CLI print (and a no-op
   under the PSU), for glitch timing-critical paths where `uart_cli_send()`'s USB
   blocking would offset and jitter the fire time.
+
+### Fixed
+- **`SWD RESET HOLD/RELEASE/pulse` now works on an APPROTECT-locked part.** `SWD
+  RESET` was running the generic SWD auto-connect preamble first; on a locked nRF
+  that falls into connect-under-reset, times out on the core halt, and aborted the
+  command **before the nRST toggle ran** — so you could never hold or release reset
+  on a locked part. `RESET` is a pure GPIO toggle (`swd_nrst_assert/release/pulse`)
+  and no longer requires a live SWD link (excluded from the auto-connect preamble,
+  alongside `CONNECT`/`CONNECTRST`/`DISCONNECT`).
+- **`TARGET RESET` no longer clobbers its stored config.** A bare `TARGET RESET`
+  (and any partial `TARGET RESET <opt>`) re-ran `target_reset_config()` with
+  hard-coded parse defaults, so `TARGET RESET PERIOD 1000 HIGH` followed by a bare
+  `TARGET RESET` pulsed 300 ms active-LOW instead of the configured 1000 ms HIGH.
+  Parse vars now seed from the stored config (each option updates only the field it
+  names), and a bare `TARGET RESET` pulses the stored config without reconfiguring.
 
 ## [0.30] — 2026-12-07 — Alphabetical HELP; doc/code sync fixes; board device path; version in USB name
 

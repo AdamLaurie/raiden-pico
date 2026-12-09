@@ -403,32 +403,57 @@ class TestTargetType:
 
 
 class TestNrfTarget:
-    """nRF52840 CLI surface, hardware-free paths only. No nRF target is wired, so
-    these exercise type selection, the safe SWD probe (reports NOT CONNECTED), and
-    the sub-command error path. The glitch verbs (SHOT/SHOTRST/APPROTECT*/ERASE)
-    switch power mode and fire the crowbar, so they are NOT exercised here — they
-    belong behind a wired-target config, like the power-group tests."""
+    """nRF52840 CLI surface, hardware-free paths only. No nRF target is wired.
+    TARGET NRF is now an ALIAS of TARGET NRF52840 — both just select the type, like
+    TARGET LPC (it is no longer an operations verb). The nRF operations
+    (STATUS/SHOT/SHOTRST/VTRIG/APPROTECT*/ERASE) all live under TARGET GLITCH;
+    generic readout goes through the SWD command family (SWD IDCODE / READ / RESET).
+    Only STATUS (a safe probe) and the error / redirect paths are exercised here —
+    the glitch verbs power-cycle / fire the crowbar and belong behind a wired config."""
 
     def test_set_type_ok(self, raiden):
         r = raiden.cmd("TARGET NRF52840")
         assert "OK" in r and "nRF52840" in r
 
+    def test_nrf_alias_sets_type(self, raiden):
+        # TARGET NRF now selects the type (alias of NRF52840), not a STATUS probe.
+        r = raiden.cmd("TARGET NRF")
+        assert "OK" in r and "nRF52840" in r
+
     def test_status_probe_no_target(self, raiden):
-        # No target wired: the SWD probe must fail gracefully, not hang.
-        raiden.cmd("TARGET NRF52840")
-        r = raiden.cmd("TARGET NRF STATUS", wait=2)
+        # STATUS moved under GLITCH. No target wired: must fail gracefully, not hang.
+        raiden.cmd("TARGET NRF")
+        r = raiden.cmd("TARGET GLITCH STATUS", wait=2)
         assert "NOT CONNECTED" in r or "DPIDR" in r
 
-    def test_info_no_target(self, raiden):
-        # Bare TARGET NRF defaults to INFO; must report not-connected cleanly.
-        raiden.cmd("TARGET NRF52840")
-        r = raiden.cmd("TARGET NRF INFO", wait=2)
-        assert "NOT CONNECTED" in r or "nRF52840 Info" in r
-
-    def test_bad_subcommand_rejected(self, raiden):
-        raiden.cmd("TARGET NRF52840")
-        r = raiden.cmd("TARGET NRF WIBBLE")
+    def test_glitch_bad_subcommand_rejected(self, raiden):
+        raiden.cmd("TARGET NRF")
+        r = raiden.cmd("TARGET GLITCH WIBBLE")
         assert "ERROR" in r
+
+    @pytest.mark.parametrize("verb", ["APPROTECTVDD", "VMINSWEEP", "APPROTECTREL"])
+    def test_glitch_usage_lists_experimental_verb(self, raiden, verb):
+        # Bare 'TARGET GLITCH' prints the usage listing (no firing, no power toggle):
+        # it must surface the EXPERIMENTAL supply-collapse / depth-scan verbs AND the
+        # release-anchored APPROTECTREL so the matcher + docs stay in step. The verbs
+        # power-cycle / fire the crowbar, so they are not run here.
+        r = raiden.cmd("TARGET GLITCH")
+        assert verb in r
+
+    def test_approtectrel_distinct_from_rst(self, raiden):
+        # APPROTECTREL (cold, release-edge anchor) and APPROTECTRST (warm nRST reboot)
+        # are different verbs — the abbreviation matcher must not collapse them. Both
+        # full names must appear in the usage listing.
+        r = raiden.cmd("TARGET GLITCH")
+        assert "APPROTECTREL" in r and "APPROTECTRST" in r
+
+    @pytest.mark.parametrize("cmd", ["SWD RDP", "SWD OPT", "SWD FLASH ERASE 0"])
+    def test_stm32_only_swd_redirects_on_nrf(self, raiden, cmd):
+        # STM32-only SWD commands must give an nRF-specific redirect (APPROTECT),
+        # NOT the misleading "could not auto-detect STM32" error, when TARGET=nRF.
+        raiden.cmd("TARGET NRF")
+        r = raiden.cmd(cmd, wait=2)
+        assert "APPROTECT" in r or "STM32-only" in r
 
 
 class TestTargetReset:
@@ -459,6 +484,18 @@ class TestTargetReset:
         r = raiden.cmd("TARGET RESET PERIOD 400")
         assert "OK" in r and "400" in r
         raiden.cmd("TARGET RESET PERIOD 300")   # restore default
+
+    def test_partial_config_preserves_other_fields(self, raiden):
+        # Regression: a partial 'TARGET RESET <opt>' must update ONLY the named
+        # field, not reset the rest to parse-time defaults. Set a non-default
+        # period, then change only the polarity, and confirm the period is
+        # PRESERVED (pre-fix it was clobbered back to 300 ms — the same root cause
+        # that made a bare 'TARGET RESET' pulse the defaults instead of the config).
+        raiden.cmd("TARGET RESET PERIOD 1000")
+        r = raiden.cmd("TARGET RESET HIGH")
+        assert "1000" in r and "HIGH" in r      # period kept, only polarity changed
+        assert "300" not in r                    # not clobbered to the default
+        raiden.cmd("TARGET RESET PERIOD 300 LOW")   # restore defaults
 
     def test_reset_idle_float_configures(self, raiden):
         # IDLE FLOAT = high-Z after the pulse (TREF-safe default). Configure only.

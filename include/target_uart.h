@@ -47,8 +47,15 @@ void target_uart_print_response_hex(void);
 // Configure target reset
 void target_reset_config(uint8_t pin, uint32_t period_ms, bool active_high);
 
-// Execute target reset
+// Execute target reset (pulses the STORED config: pin/period/polarity/idle)
 void target_reset_execute(void);
+
+// Stored reset-config accessors (so a partial 'TARGET RESET <opt>' updates only
+// the named field and a bare 'TARGET RESET' pulses without reconfiguring).
+uint8_t  target_reset_get_pin(void);
+uint32_t target_reset_get_period_ms(void);
+bool     target_reset_get_active_high(void);
+bool     target_reset_get_idle_hold(void);
 
 // Check if initialized
 bool target_is_initialized(void);
@@ -85,6 +92,11 @@ void target_power_off(bool silent);
 void target_power_cycle(uint32_t time_ms);
 bool target_power_get_state(void);
 void target_power_ensure_on(void);  // silent power-on for connect/sync choke points
+
+// GPIO mask the power group actually drives (GP10 in EXTERNAL, GP10/11/12 ganged in
+// INTERNAL). Exposed for the nRF GP10 supply-collapse glitch, which pulls this mask
+// LOW mid-boot to dip VDD (the pins ARE the supply) then restores it HIGH.
+uint32_t target_power_active_mask(void);
 
 // Power mode (GP10/11/12 group: INTERNAL source vs EXTERNAL supply + crowbar gate)
 void target_set_power_mode(power_mode_t mode);
