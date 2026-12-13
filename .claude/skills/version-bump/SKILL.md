@@ -1,9 +1,9 @@
 ---
 name: version-bump
-description: Firmware-change discipline for Raiden Pico — any firmware change (src/*.c, src/*.pio, include/*.h that alters the built raiden_pico.uf2's behavior or output) that will be committed/pushed MUST carry a version bump relative to the version LIVE on main. Determine that baseline by fetching the remote FIRST (git fetch origin; read origin/main's version) — never a local or un-fetched ref, which can be stale after a merge. The bump is per released batch, NOT per edit: once the current uncommitted working tree is already ahead of main's version, further edits in the same uncommitted batch need NO additional bump. The version lives in ONE place — RAIDEN_FW_VERSION and RAIDEN_FW_BCD in include/version.h (surfaced by the VERSION command, boot banner, USB manufacturer string + bcdDevice); bump both together. Also: if any source file is touched between testing and committing/pushing, a full flash + retest is required before the push. Invoke whenever you edit firmware source, are about to build + flash a firmware change, or are about to commit/push firmware.
+description: Firmware-change discipline for Raiden Pico. On a feature/support BRANCH, do NOT bump the version — leave include/version.h exactly as it is (normally equal to main's version); make as many firmware changes as you like without touching it. The version bump is applied ONCE, when the work lands on main (at the merge), so a branch never carries per-edit or per-batch version churn and two branches never collide on the same next-version number. At merge, determine main's live version by fetching the remote FIRST (git fetch origin; read origin/main's version) and bump above it. The version lives in ONE place — RAIDEN_FW_VERSION and RAIDEN_FW_BCD in include/version.h (surfaced by the VERSION command, boot banner, USB manufacturer string + bcdDevice); bump both together, with a matching CHANGELOG entry. Independent of versioning: if any firmware source is touched between testing and committing/pushing, a full flash + retest is required before the push. Invoke whenever you edit firmware source, build + flash a firmware change, or are about to commit/push a branch or merge it to main.
 ---
 
-# Every firmware change bumps the version
+# The version bump happens at merge to main — not on the branch
 
 The firmware version is the one string a user (and host tooling) reads to know
 *what is actually on the chip*. If the binary's behavior changes but the version
@@ -12,52 +12,49 @@ can't tell whether a fix or feature is really on the part. This bites hardest on
 this project because flashing is a manual drag-drop dance; the `VERSION` readout
 is the only confirmation the right firmware landed.
 
-**Rule: a firmware behavior/output change that you commit/push MUST be accompanied
-by a version that is higher than the one LIVE on `main`, in the same commit as the
-code.**
+But bumping on every branch or every batch causes churn and **collisions**: two
+branches in flight both claim `vX.(Y+1)`, and whichever merges second is wrong.
+So the project defers the bump to the single point where firmware actually becomes
+released — the **merge to main**. That is the only place `main`'s version advances,
+so it is the only place the next number is unambiguous.
 
-The bump is measured **against `main` (the last committed/pushed version), not your
-working tree**, and it is **per released batch, not per edit**:
+## On a branch: leave the version where it is
 
-- If `main` is at `vX.Y` and your uncommitted work is still at `vX.Y`, bump once
-  (to `vX.(Y+1)`) — that single bump covers the whole uncommitted batch.
-- If your uncommitted tree is **already** ahead of `main` (you bumped earlier in
-  this batch), **do NOT bump again** for subsequent edits/flash cycles before the
-  commit. Re-incrementing per edit just churns the version.
-- You only need a *new* bump once the current batch has been committed/pushed and
-  you start the next change on top of it.
+**Rule: while working on any branch, do NOT edit `RAIDEN_FW_VERSION` /
+`RAIDEN_FW_BCD`.** Leave `include/version.h` exactly as it stands, however many
+firmware changes you commit.
 
-So the question is never "did I edit firmware?" — it's "**is my working-tree version
-already ahead of `main`?**" If yes, you're done; if no, bump once.
+- The branch's version normally **equals `main`'s current version** — that is
+  expected and correct, not something to "fix."
+- If the branch is **already ahead** of `main` (it was bumped earlier, under the
+  old rule or from prior work), leave it as it is — do **not** revert it and do
+  **not** bump it again.
+- The question "is my working tree ahead of `main`?" no longer gates branch
+  commits. Just commit the code. Branch pushes carry no version change.
 
-## Determine `main`'s version from the REMOTE, after a fetch — never a local ref
+## At merge to main: bump once, above the live `main`
 
-"The version LIVE on `main`" means what is **actually on the remote `main` right
-now** — not what your local checkout thinks. Both your local `main` branch and even
-`origin/main` can be **stale**: a merged PR (someone else's, or your own from
-another machine) advances the remote `main` without touching your local refs until
-you fetch. Bump against a stale ref and you under-count — you can ship a version
-that is *behind or equal to* one already released, exactly the ambiguity this skill
-exists to prevent.
+When the branch's work lands on `main`, apply a **single** version bump
+representing the whole merged batch, higher than the version currently live on
+`main`. This is a commit made as part of finalizing the merge / PR (or already
+present on the branch if it was bumped earlier — in which case just confirm it is
+still above the freshly-fetched `main` and leave it).
 
-**Always fetch first, then read the version from the freshly-updated remote ref:**
+**Determine `main`'s live version from the REMOTE, after a fetch — never a local
+or un-fetched ref**, which can be stale after someone else's merge:
 
 ```bash
 git fetch origin --quiet
-git show origin/main:src/command_parser.c | grep -m1 'Glitcher v'   # ← the LIVE main version
+git show origin/main:include/version.h | grep -m1 RAIDEN_FW_VERSION   # ← the LIVE main version
 ```
 
-Do NOT compute the bump from `git show main:...` (your local branch — often far
-behind) or from an `origin/main` you have not fetched **this session**. If the
-fetch moves `origin/main`, re-derive the bump from the new value before committing.
-(This rule exists because a bump was once computed against an un-fetched
-`origin/main` that was two releases stale — the branch had in fact already been
-merged to `main` at a higher version, so the local ref lied.)
+Bump above that value:
+- **Minor** (`vX.Y` → `vX.(Y+1)`) for a new feature/command or a behavior change.
+- **Patch** (add a `.Z` field) for a small bug fix.
 
-Your branch may also sit *ahead* of the live `main` on commits not merged yet (a
-prior unmerged PR, or earlier work this session). That does not change the
-baseline: the bump is still measured from the freshly-fetched `origin/main`; being
-already ahead of it just means "do not bump again" (see above).
+If the fetch shows `main` advanced past where the branch's bump assumed (another
+branch merged first), re-derive the number before merging — the branch's drafted
+`vX.(Y+1)` may now need to be `vX.(Y+2)`.
 
 ## Where the version lives
 
@@ -83,28 +80,20 @@ tooling and `tests/conftest.py` gate on the word "Raiden". **Bump BOTH macros
 together** (e.g. `v0.31` ⇒ `0x0031`); a mismatch makes `lsusb -v` disagree with
 the `VERSION` command.
 
-## How to bump
+## The CHANGELOG entry rides with the bump
 
-- **Minor** (`vX.Y` → `vX.(Y+1)`) for a new feature/command or a behavior change
-  (new CLI command, new mode, a refactor that changes timing/behavior/output).
-- **Patch** (add a `.Z` field if needed) for a small bug fix.
-- One bump per logical change/PR — don't double-bump for the same change.
-  **Bump from the version that is LIVE on `main` (committed/pushed), not your local
-  working-tree value** — if nothing's been pushed since the last release, the whole
-  uncommitted batch is one bump (don't re-increment for each edit/flash cycle).
-
-## Also update the CHANGELOG
-
-Every version bump MUST add a matching entry to **`CHANGELOG.md`** in the same
-change — that's the only place changes are tracked outside commit messages. Add a
+Every version bump MUST have a matching **`CHANGELOG.md`** entry — a
 `## [X.Y] — <date>` section with `Added` / `Changed` / `Fixed` / `Removed`
-subsections as appropriate. Keep it user-facing (what the device now does), not a
-code diff.
+subsections, user-facing (what the device now does), not a code diff. Since the
+bump lands at merge, the changelog number is finalized there too. You MAY draft
+the changelog prose on the branch, but treat its `[X.Y]` heading as provisional
+until the merge fixes `main`'s next number.
 
 ## Re-flash + retest if source changed after the last test
 
-The proof that firmware works is only valid for the **exact binary that was on
-the chip when you tested it**. Any edit to firmware source (`src/*.c`,
+This discipline is **independent of versioning** and always applies, on branch or
+at merge. The proof that firmware works is only valid for the **exact binary that
+was on the chip when you tested it**. Any edit to firmware source (`src/*.c`,
 `src/*.pio`, `include/*.h`) after your last flash+test produces a *different*
 binary — the earlier "tests passed" no longer applies to what you're about to
 ship, however small the edit looks.
@@ -112,9 +101,7 @@ ship, however small the edit looks.
 **Rule: if ANY source file is touched between testing and committing/pushing, you
 MUST do a full flash of the freshly-built firmware and re-run the tests before
 the push.** No exceptions for "it's a one-liner" or "it obviously can't matter" —
-the whole point of the on-device test is to catch the case where it did. (This
-skill exists because a "trivial" post-test edit — e.g. a missed code path in one
-of several near-identical functions — shipped untested more than once.)
+the whole point of the on-device test is to catch the case where it did.
 
 Applies to the commit/push, not just the edit: the sequence must end
 `edit → build → flash → retest green → commit → push`, with no source edit after
@@ -122,26 +109,32 @@ the retest. If you amend a commit or add "just one more fix," the clock resets �
 re-flash and retest again. Host-only edits (`tests/`, `scripts/`, `*.md`) don't
 change the binary, so they need a test re-run but not a re-flash.
 
-## Checklist
+## Checklist — on a branch
+
+- [ ] **Did NOT touch `RAIDEN_FW_VERSION` / `RAIDEN_FW_BCD`.** The version stays
+      exactly where it was (normally `main`'s value; or an existing ahead-of-`main`
+      value left untouched).
+- [ ] **No firmware source edited since the last flash+test?** If any was, re-flash
+      the freshly-built firmware and re-run the tests green BEFORE committing/pushing.
+- [ ] Code committed/pushed with no version change in the diff.
+
+## Checklist — at merge to main
 
 - [ ] **Ran `git fetch origin` and read `main`'s live version from `origin/main`
       (the remote), not a local/stale ref** — that freshly-fetched value is the bump
       baseline.
-- [ ] Did this change alter firmware behavior or output (`src/*.c`, `src/*.pio`,
-      `include/*.h`)? → ensure the working-tree version is ahead of that live `main`.
-      If it already is (you bumped earlier in this uncommitted batch), do NOT bump again.
-- [ ] **No firmware source edited since the last flash+test?** If any was, re-flash
-      the freshly-built firmware and re-run the tests green BEFORE committing/pushing.
-- [ ] `RAIDEN_FW_VERSION` **and** `RAIDEN_FW_BCD` in `include/version.h` updated
-      together, bumped from the LIVE-on-`main` version (one bump per uncommitted batch).
-- [ ] **`CHANGELOG.md` entry added** for the new version (Added/Changed/Fixed/Removed).
-- [ ] The bump + changelog ride in the **same commit** as the firmware change.
-- [ ] Flashed + verified `VERSION` on the device matches the bumped source
-      (so you know the new firmware actually landed).
+- [ ] `RAIDEN_FW_VERSION` **and** `RAIDEN_FW_BCD` in `include/version.h` set to a
+      value **above** that live `main` (one bump for the whole merged batch). If the
+      branch already carries such a value, confirm it is still above `main` and keep it.
+- [ ] **`CHANGELOG.md` entry** present for the new version, its `[X.Y]` heading
+      matching the final number.
+- [ ] Flashed + verified `VERSION` on the device matches the merged source
+      (so you know the released firmware actually landed).
 
-## When NOT to bump
+## When the version does NOT change at all
 
 - Docs-only changes (`README.md`, `*.md`), host-side Python (`scripts/`, `tests/`),
   or pure comment/whitespace edits that don't change behavior or output — these
-  don't alter the firmware a user runs, so the version stays.
-- If unsure: does the change alter what the device *does* or *prints*? If yes, bump.
+  don't alter the firmware a user runs, so no bump is warranted even at merge.
+- If unsure whether a merge needs a bump: does the merged change alter what the
+  device *does* or *prints*? If yes, bump above live `main`; if no, leave it.
