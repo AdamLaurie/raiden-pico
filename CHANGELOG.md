@@ -1,3 +1,24 @@
+## [0.31] — 2026-12-13 — I2CSWEEP pause-swept rail-cut; I2CPULSE entry fix
+
+### Added
+- **`TARGET GLITCH I2CSWEEP [attempts] [lo_us] [hi_us] [step_us] [mv]`** — a
+  pause-swept ADC-gated rail-cut across the boot-ROM RDP check (STM32F401).
+  Combines I2CGATE's ADC-feedback depth control with a swept anchor→dip pause,
+  fired from the cmd-byte ACK slot, walking the dip across the ~0.6 µs
+  `rdp_locked()` window. Classifies each shot (ACK+non-FF = bypass, ACK+all-FF,
+  dipped-NACK, bus-dead→re-entry) and tracks the hit pause band. Internal mode
+  only; no SWD. Full arg validation + `config_none` regression tests + HELP/README.
+  - **Result: RDP0-validated (data path proven); RDP1 depth ladder (2150–2360 mV
+    × 400 shots) = 100% BOR, 0 bypass.** Confirms the I2C INTERNAL-power glitch
+    path is exhausted (sub-50 mV ride-through↔BOR knife-edge); next lever is an
+    EXTERNAL VCAP crowbar. See `RDP1_FPB_INVESTIGATION.md`.
+
+### Fixed
+- **`TARGET GLITCH I2CPULSE` bootloader-entry starvation.** The PIO rail-sink
+  geometry was claimed *before* bootloader entry, starving the rail so the GET
+  handshake failed ("bootloader not responding"). Entry now runs on full power
+  first (enter → GET → warmup), and the sink is armed only afterwards.
+
 ## [0.30] — 2026-12-07 — Alphabetical HELP; doc/code sync fixes; board device path; version in USB name
 
 ### Changed

@@ -796,6 +796,7 @@ void command_parser_execute(cmd_parts_t *parts) {
         uart_cli_send("TARGET GLITCH I2CGATE [attempts] [mv] - Glitch boot-ROM RDP check during I2C cmd stretch [STM32F401]\r\n");
         uart_cli_send("TARGET GLITCH I2CPROBE [samples] [us] - SWD-halt mid-stretch, read PC to map RDP-check timing [STM32F401]\r\n");
         uart_cli_send("TARGET GLITCH I2CPULSE [n] [lo] [hi] [step] [w] - PIO ns-resolution rail-pulse sweep (ticks) [STM32F401]\r\n");
+        uart_cli_send("TARGET GLITCH I2CSWEEP [n] [lo] [hi] [step] [mv] - Pause-swept ADC-gated rail-cut across RDP check (us) [STM32F401]\r\n");
         uart_cli_send("TARGET GLITCH LITERAL             - Literal payload test\r\n");
         uart_cli_send("TARGET GLITCH PAYLOAD [V] [n]    - Glitch with SRAM payload\r\n");
         uart_cli_send("TARGET GLITCH REGDUMP             - Register dump payload\r\n");
@@ -2598,13 +2599,14 @@ void command_parser_execute(cmd_parts_t *parts) {
                 uart_cli_send("  I2CGATE [attempts] [mv]    - glitch boot-ROM RDP check during I2C cmd stretch\r\n");
                 uart_cli_send("  I2CPROBE [samples] [us]    - SWD-halt mid-stretch, read PC (map RDP check timing)\r\n");
                 uart_cli_send("  I2CPULSE [n] [lo] [hi] [step] [w] - PIO ns-resolution rail pulse sweep (ticks)\r\n");
+                uart_cli_send("  I2CSWEEP [n] [lo] [hi] [step] [mv] - pause-swept ADC-gated rail-cut across RDP check (us)\r\n");
                 uart_cli_send("  ETSRECON [phases] [reps]   - ADC1 equivalent-time power recon: locate RDP check in time\r\n");
                 uart_cli_send("                               (mv = dip depth in mV, 0/omit = auto-sweep 1.30->0.70V)\r\n");
             } else {
                 const char *glitch_cmds[] = {"TEST", "SWEEP", "PAYLOAD", "BYPASS", "SHADOWBYPASS", "SHADOWSCAN", "LPCBYPASS",
                                              "HALT", "CLEANWAKE", "SHADOWCHAR", "SHADOWTRACE", "LITERAL", "REGDUMP", "GLITCH_REGDUMP", "RESETTEST", "TIMING",
                                              "ROMFPB", "ROMFPBCTL", "ROMGADGET", "I2CGATE",
-                                             "I2CPROBE", "I2CPULSE", "ETSRECON"};
+                                             "I2CPROBE", "I2CPULSE", "I2CSWEEP", "ETSRECON"};
                 if (!match_and_replace(&parts->parts[2], glitch_cmds, sizeof(glitch_cmds) / sizeof(glitch_cmds[0]), "GLITCH command")) {
                     goto api_response;
                 }
@@ -2915,6 +2917,58 @@ void command_parser_execute(cmd_parts_t *parts) {
                         }
                     }
                     if (ok) target_power_i2cpulse(n, lo, hi, step, w);
+                } else if (strcmp(parts->parts[2], "I2CSWEEP") == 0) {
+                    // ADC-gated rail-cut dip (corrupting depth) fired from the
+                    // cmd-byte ACK-slot anchor after a swept pause — walks the
+                    // dip across rdp_locked(). Usage:
+                    //   TARGET GLITCH I2CSWEEP [attempts] [lo_us] [hi_us] [step_us] [mv]
+                    //   pauses in us; mv = dip depth threshold (0 = default 2200mV)
+                    extern void target_power_i2csweep(uint32_t attempts, uint32_t pause_lo,
+                                                      uint32_t pause_hi, uint32_t pause_step,
+                                                      uint32_t vmin_mv);
+                    uint32_t n = 200, lo = 0, hi = 20, step = 1, mv = 0;
+                    bool ok = true;
+                    if (parts->count >= 4) {
+                        char *end = NULL;
+                        n = (uint32_t)strtoul(parts->parts[3], &end, 10);
+                        if (end == parts->parts[3] || *end != '\0' || n == 0 || n > 20000) {
+                            uart_cli_printf("ERROR: Bad I2CSWEEP attempt count '%s' (1..20000)\r\n", parts->parts[3]);
+                            ok = false;
+                        }
+                    }
+                    if (ok && parts->count >= 5) {
+                        char *end = NULL;
+                        lo = (uint32_t)strtoul(parts->parts[4], &end, 10);
+                        if (end == parts->parts[4] || *end != '\0') {
+                            uart_cli_printf("ERROR: Bad I2CSWEEP pause_lo '%s' (us)\r\n", parts->parts[4]);
+                            ok = false;
+                        }
+                    }
+                    if (ok && parts->count >= 6) {
+                        char *end = NULL;
+                        hi = (uint32_t)strtoul(parts->parts[5], &end, 10);
+                        if (end == parts->parts[5] || *end != '\0' || hi < lo) {
+                            uart_cli_printf("ERROR: Bad I2CSWEEP pause_hi '%s' (>= pause_lo)\r\n", parts->parts[5]);
+                            ok = false;
+                        }
+                    }
+                    if (ok && parts->count >= 7) {
+                        char *end = NULL;
+                        step = (uint32_t)strtoul(parts->parts[6], &end, 10);
+                        if (end == parts->parts[6] || *end != '\0' || step == 0) {
+                            uart_cli_printf("ERROR: Bad I2CSWEEP pause_step '%s' (>0 us)\r\n", parts->parts[6]);
+                            ok = false;
+                        }
+                    }
+                    if (ok && parts->count >= 8) {
+                        char *end = NULL;
+                        mv = (uint32_t)strtoul(parts->parts[7], &end, 10);
+                        if (end == parts->parts[7] || *end != '\0') {
+                            uart_cli_printf("ERROR: Bad I2CSWEEP depth '%s' (mV, 0 = default 2200)\r\n", parts->parts[7]);
+                            ok = false;
+                        }
+                    }
+                    if (ok) target_power_i2csweep(n, lo, hi, step, mv);
                 } else if (strcmp(parts->parts[2], "ETSRECON") == 0) {
                     // Equivalent-time-sampling power recon (ADC1/GP27 shunt):
                     // reconstruct a sub-ADC-sample power trace of the RDP-check
