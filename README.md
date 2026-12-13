@@ -750,6 +750,11 @@ wired to GP12, so the firmware keeps the bench safe.
   - Zero ACKs across the full 0-100us post-ACK band at every geometry — consistent with the ROM analysis: the verdict latches ~0.6us after the cmd byte ACK, and at RDP1 a false-pass needs compare/control-flow corruption, which the open-loop PIO sink cannot deliver without ADC feedback (I2CGATE's hook has it, the PIO pulse doesn't).
   - I2CPULSE remains useful as a timing recon primitive; the ADC-feedback CPU hook (I2CGATE) is the depth-accurate primitive.
 
+**`TARGET GLITCH I2CSWEEP [attempts] [lo_us] [hi_us] [step_us] [mv]`** - Pause-swept ADC-gated rail-cut across the RDP check [STM32F401]
+- Combines I2CGATE's ADC-feedback depth control with a swept pause: fires the ADC-gated rail-cut dip from the cmd-byte ACK-slot anchor (via `i2c_bl_send_cmd_ackhook`) after a per-shot `pause` of `lo..hi` µs in `step` increments, walking the dip across the ~0.6 µs `rdp_locked()` dispatch window. `mv` = dip depth threshold (0 = default 2200 mV). Internal mode only; no SWD, never halts the core. Caps attempts at 20000.
+- Classifies each shot: ACK + non-FF read (RDP0 clean / RDP1 **bypass**), ACK + all-FF (inconclusive), dipped NACK (RDP0 hit / RDP1 gated), bus-dead (BOR → auto re-entry). Tracks the pause band that produced any hit.
+- Bench findings: RDP0-validated (reads the flash marker every clean shot — data path proven). **RDP1 result: a wide depth ladder (2150–2360 mV × 400 shots each, ~2400 shots) = 100% BOR, 0 bypass, 0 clean corruption.** The corrupting window is a sub-50 mV knife-edge between "decoupling holds the core" and "BOR" that an INTERNAL-power rail-cut cannot hold — consistent with I2CGATE/I2CPULSE. Confirms the I2C INTERNAL-power glitch path is exhausted; the only remaining lever is an EXTERNAL VCAP crowbar on the regulated core rail.
+
 **`TARGET TIMEOUT [<ms>]`** - Get/set transparent bridge timeout
 - Default: 50ms
 

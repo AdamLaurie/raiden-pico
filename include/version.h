@@ -16,8 +16,8 @@
 // Keep the two in step: RAIDEN_FW_BCD must encode the same number as
 // RAIDEN_FW_VERSION. (See the version-bump skill.)
 // ============================================================================
-#define RAIDEN_FW_VERSION "v0.30"
-#define RAIDEN_FW_BCD     0x0030
+#define RAIDEN_FW_VERSION "v0.31"
+#define RAIDEN_FW_BCD     0x0031
 
 // The USB manufacturer string = brand + version. udev derives ID_VENDOR from it,
 // so BOTH `lsusb` and the by-id path carry the version as an at-a-glance "is this

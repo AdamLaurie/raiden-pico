@@ -1026,6 +1026,44 @@ class TestEtsreconErrors:
         assert "Bad ETSRECON reps" in r
 
 
+# ── TARGET GLITCH I2CSWEEP (cli-errors rule: explicit errors) ──
+
+class TestI2csweepErrors:
+    """I2CSWEEP's run path drives I2C + an ADC-gated rail-cut on hardware (never
+    run here); these cover only the argument-validation error paths (USB-only).
+    A non-numeric arg must error, not strtoul->0 and launch the sweep."""
+
+    def test_i2csweep_garbage_attempts(self, raiden):
+        r = raiden.cmd("TARGET GLITCH I2CSWEEP WIBBLE")
+        assert "ERROR" in r
+        assert "Bad I2CSWEEP attempt count" in r
+
+    def test_i2csweep_attempts_out_of_range(self, raiden):
+        r = raiden.cmd("TARGET GLITCH I2CSWEEP 99999")
+        assert "ERROR" in r
+        assert "Bad I2CSWEEP attempt count" in r
+
+    def test_i2csweep_garbage_pause_lo(self, raiden):
+        r = raiden.cmd("TARGET GLITCH I2CSWEEP 200 WIBBLE")
+        assert "ERROR" in r
+        assert "Bad I2CSWEEP pause_lo" in r
+
+    def test_i2csweep_pause_hi_below_lo(self, raiden):
+        r = raiden.cmd("TARGET GLITCH I2CSWEEP 200 50 10")
+        assert "ERROR" in r
+        assert "Bad I2CSWEEP pause_hi" in r
+
+    def test_i2csweep_zero_step(self, raiden):
+        r = raiden.cmd("TARGET GLITCH I2CSWEEP 200 0 20 0")
+        assert "ERROR" in r
+        assert "Bad I2CSWEEP pause_step" in r
+
+    def test_i2csweep_garbage_depth(self, raiden):
+        r = raiden.cmd("TARGET GLITCH I2CSWEEP 200 0 20 1 WIBBLE")
+        assert "ERROR" in r
+        assert "Bad I2CSWEEP depth" in r
+
+
 # ── TARGET GLITCH SHADOWTRACE (cli-errors rule: explicit errors) ──
 
 class TestShadowtraceErrors:
